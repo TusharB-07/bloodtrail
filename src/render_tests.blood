@@ -1,0 +1,95 @@
+/// Tests for `bloodtrail.render`.
+namespace bloodtrail.render
+
+fn p(line: str) -> bloodtrail.record.Parsed {
+    bloodtrail.record.parse_line(line)
+}
+
+test "level tags pad and upper" {
+    assert level_tag(bloodtrail.record.Level.Error) == "ERROR"
+    assert level_tag(bloodtrail.record.Level.Warn) == "WARN "
+    assert level_tag(bloodtrail.record.Level.Unknown) == "UNKNOWN"
+}
+
+test "level colors are sgr" {
+    assert level_color(bloodtrail.record.Level.Error) == "\x1b[31m"
+    assert level_color(bloodtrail.record.Level.Unknown) == ""
+}
+
+test "pretty plain without color" {
+    let out = pretty(p("2026-11-06T22:05:00Z INFO server started"), false)
+    assert out.contains("INFO ")
+    assert out.contains("server started")
+    assert out.ends_with("\n")
+    assert !out.contains("\x1b[")
+}
+
+test "pretty json record uses message field" {
+    let out = pretty(p("{\"level\":\"error\",\"message\":\"db down\",\"timestamp\":\"2026-11-06T22:05:00Z\"}"), false)
+    assert out.contains("ERROR ")
+    assert out.contains("db down")
+    assert !out.contains("\"message\"")
+}
+
+test "pretty with color emits sgr codes" {
+    let out = pretty(p("ERROR bad thing"), true)
+    assert out.contains("\x1b[1m\x1b[31mERROR")
+    assert out.contains("\x1b[0m")
+}
+
+test "short time formats hh mm ss mmm" {
+    assert short_time(1794002700125000000) == "22:05:00.125"
+}
+
+test "json record shape" {
+    let out = json_record(p("{\"level\":\"warn\",\"msg\":\"low disk\",\"trace_id\":\"t1\",\"ts\":1794002700}"))
+    assert out.starts_with("{\"level\":\"warn\"")
+    assert out.contains("\"ts_ns\":1794002700000000000")
+    assert out.contains("\"message\":\"low disk\"")
+    assert out.contains("\"raw\":\"{\\\"level\\\":\\\"warn\\\",\\\"msg\\\":\\\"low disk\\\",\\\"trace_id\\\":\\\"t1\\\",\\\"ts\\\":1794002700}\"")
+    assert out.contains("\"fields\":{\"level\":\"warn\",\"msg\":\"low disk\",\"trace_id\":\"t1\",\"ts\":1794002700}")
+    assert out.ends_with("}\n")
+    let v = std.json.Value.parse(out)?
+    let lv = v.get_view("level")
+    if lv is .Some(l) {
+        assert l.as_str_view() == .Some("warn")
+    }
+    let f = v.get_view("fields")
+    if f is .Some(fv) {
+        let m = fv.get_view("msg")
+        if m is .Some(mv) {
+            assert mv.as_str_view() == .Some("low disk")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "json record without timestamp emits nulls" {
+    let out = json_record(p("plain line"))
+    assert out.contains("\"ts_ns\":null")
+    assert out.contains("\"ts\":null")
+    assert !out.contains("\"fields\"")
+}
+
+test "agent record includes matched block" {
+    let f = bloodtrail.filter.Filters.any()
+    f.needle = "plain"
+    let out = agent_record(p("plain line"), f)
+    assert out.contains("\"matched\":{\"level\":true,\"search\":true,\"regex\":false,\"trace\":false}")
+    assert std.json.Value.parse(out)?.is_object()
+}
+
+test "csv escaping follows rfc4180" {
+    assert csv_escape("plain") == "plain"
+    assert csv_escape("a,b") == "\"a,b\""
+    assert csv_escape("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert csv_escape("line\nbreak") == "\"line\nbreak\""
+}
+
+test "csv record columns" {
+    let out = csv_record(p("{\"level\":\"error\",\"message\":\"boom, now\",\"ts\":1794002700}"))
+    assert out == "2026-11-06T22:05:00Z,error,-,\"boom, now\",\"{\"\"level\"\":\"\"error\"\",\"\"message\"\":\"\"boom, now\"\",\"\"ts\"\":1794002700}\"\n"
+}

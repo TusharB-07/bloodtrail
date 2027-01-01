@@ -1,0 +1,21 @@
+2026-11-06T21:20:00 ERROR connection refused to postgres at 10.0.96531.96531:5432 from auth
+{"ts": 1794000000, "level": "WARN", "service": "billing", "message": "slow query took 78908 ms", "trace_id": "0822e8f307a017fc37f8815e3b8faa18", "status": 500, "duration_ms": 1719}
+{"ts": 1794000000, "level": "INFO", "service": "search", "message": "request served", "trace_id": "96da1dac4737cf36de8ac24101a9e71f", "status": 200, "duration_ms": 637}
+2026-11-06T21:20:00 INFO request served from notify
+{"ts": 1794000000, "level": "INFO", "service": "search", "message": "cache hit for user 82628", "trace_id": "0b1f9163bacf759c8946f91e1ff49b78", "status": 500, "duration_ms": 1482}
+{"ts": 1794000000, "level": "WARN", "service": "auth", "message": "slow query took 37931 ms", "trace_id": "b45ed1f011ce0bbba948c5e73a578a8e", "status": 404, "duration_ms": 1139}
+2026-11-06T21:20:00 INFO cache hit for user 279947 from notify
+{"ts": 1794000000, "level": "ERROR", "service": "billing", "message": "connection refused to postgres at 10.0.35383.35383:5432", "trace_id": "88bd6407baa83eab29d461237656af72", "status": 200, "duration_ms": 230}
+{"ts": 1794000000, "level": "INFO", "service": "search", "message": "request served", "trace_id": "0837b8a3ce1750c166b210f1448aaa9e", "status": 200, "duration_ms": 2685}
+2026-11-06T21:20:00 WARN slow query took 18302 ms from notify
+{"ts": 1794000000, "level": "INFO", "service": "ingest", "message": "cache hit for user 145052", "trace_id": "95a76d796dade5d795625cab663f1c97", "status": 200, "duration_ms": 193}
+{"ts": 1794000000, "level": "INFO", "service": "ingest", "message": "request served trace_id=27209bdfa0a028f4cac56c12ae340454 duration_ms=78173", "trace_id": "27209bdfa0a028f4cac56c12ae340454", "status": 500, "duration_ms": 1918}
+2026-11-06T21:20:00 WARN slow query took 94467 ms from search
+{"ts": 1794000000, "level": "ERROR", "service": "notify", "message": "timeout after 426 ms calling upstream search", "trace_id": "5715bd6f1c8e4b226f4c7427287d06ca", "status": 200, "duration_ms": 2080}
+{"ts": 1794000000, "level": "FATAL", "service": "search", "message": "panic: runtime error index out of range [79819]", "trace_id": "deda4e16a0134c66d77781f6a39231a7", "status": 200, "duration_ms": 2210}
+2026-11-06T21:20:00 WARN disk usage at 64043% on /dev/sda1 from search
+{"ts": 1794000000, "level": "INFO", "service": "auth", "message": "request served trace_id=d4e80839ce884eb93d4c3da90ed42f1a duration_ms=74365", "trace_id": "d4e80839ce884eb93d4c3da90ed42f1a", "status": 404, "duration_ms": 284}
+{"ts": 1794000000, "level": "WARN", "service": "notify", "message": "disk usage at 72064% on /dev/sda1", "trace_id": "885f6e66c40d203120de79aca8e56e0c", "status": 500, "duration_ms": 1734}
+2026-11-06T21:20:00 WARN disk usage at 93448% on /dev/sda1 from search
+{"ts": 1794000000, "level": "INFO", "service": "notify", "message": "cache hit for user 22057", "trace_id": "847fd9b473941efa3f7610643985c3cf", "status": 200, "duration_ms": 2411}
+{"ts": 1794000000, "level"

@@ -1,0 +1,184 @@
+/// Filters over parsed records: levels, regex, fixed-string, time windows, trace IDs.
+namespace bloodtrail.filter
+
+/// Every filter the CLI applies; an empty `Filters` matches everything.
+pub struct Filters {
+    /// Exact level set (empty = any level).
+    pub levels: Set<bloodtrail.record.Level>
+    /// Minimum severity threshold.
+    pub min_level: Option<bloodtrail.record.Level>
+    /// Regex the whole raw line must match.
+    pub regex: Option<regex.Matcher>
+    /// Case-insensitive fixed-string needle (empty = off).
+    pub needle: str
+    /// Window start (ns), inclusive.
+    pub since_ns: Option<i64>
+    /// Window end (ns), inclusive.
+    pub until_ns: Option<i64>
+    /// Trace/request ID that must appear in some field.
+    pub trace_id: str
+    /// Keep lines with no detected timestamp when a time window is active.
+    pub keep_unstamped: bool
+}
+
+/// A `Filters` that matches every bloodtrail.record.
+pub fn Filters.any() -> Filters {
+    Filters {
+        levels: Set.new<bloodtrail.record.Level>(),
+        min_level: .None,
+        regex: .None,
+        needle: "",
+        since_ns: .None,
+        until_ns: .None,
+        trace_id: "",
+        keep_unstamped: false,
+    }
+}
+
+/// Compile `pattern`, case-insensitively when `icase`. Fails with the regex engine's reason.
+pub fn compile_regex(pattern: str, icase: bool) -> regex.Matcher fails { regex.Refused } {
+    let full = if icase && !pattern.starts_with("(?i)") { "(?i)$pattern" } else { pattern }
+    regex.Matcher.compile(full, regex.CompileOptions {})?
+}
+
+/// Seconds named by a relative duration like `10m`, `2h`, `7d`, `30s`, `1w` or `1h30m`.
+pub fn rel_seconds(s: str) -> Option<i64> {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0 {
+        return .None
+    }
+    let total = loop (at: u64 = 0, acc: i64 = 0, any: bool = false) {
+        if at >= n {
+            break if any { acc } else { -1 }
+        }
+        let d_start = at
+        let d_end = loop (i: u64 = at) {
+            if i >= n || t.byte(i) < '0' || t.byte(i) > '9' {
+                break i
+            }
+            continue(i + 1)
+        }
+        if d_end == d_start || d_end >= n {
+            break -1
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(t[d_start..d_end])
+        let num = parsed ?? 1_000_000_000_000
+        let unit = t.byte(d_end)
+        let mult: i64 = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+            _ => break -1,
+        }
+        continue(d_end + 1, acc + num.to_i64() * mult, true)
+    }
+    if total < 0 {
+        return .None
+    }
+    .Some(total)
+}
+
+/// Parse a `--since` argument: relative (`10m`) is `now` minus the duration, absolute
+/// (`2026-11-06T00:00:00Z`, epoch) is the instant itself.
+pub fn parse_since(s: str, now_ns: i64) -> Option<i64> {
+    if rel_seconds(s) is .Some(secs) {
+        return .Some(now_ns - secs * 1_000_000_000)
+    }
+    bloodtrail.record.parse_timestamp(s)
+}
+
+/// Parse a `--until` argument: relative means `now` plus the duration, absolute is the instant.
+pub fn parse_until(s: str, now_ns: i64) -> Option<i64> {
+    if rel_seconds(s) is .Some(secs) {
+        return .Some(now_ns + secs * 1_000_000_000)
+    }
+    bloodtrail.record.parse_timestamp(s)
+}
+
+/// Parse a `--level` argument (`error,warn`), returning unknown names for the error message.
+pub fn parse_levels(spec: str) -> Result<Set<bloodtrail.record.Level>, str> {
+    let set = Set.new<bloodtrail.record.Level>()
+    for part in spec.split(",") {
+        let name = part.trim()
+        if name.is_empty() {
+            continue
+        }
+        if bloodtrail.record.level_from_name(name) is .Some(l) {
+            set.insert(l)
+        } else {
+            return .Err(name.clone())
+        }
+    }
+    .Ok(set)
+}
+
+/// Case-insensitive ASCII substring test.
+pub fn ci_contains(hay: str, needle: str) -> bool {
+    let h = hay.len()
+    let w = needle.len()
+    if w == 0 {
+        return true
+    }
+    if h < w {
+        return false
+    }
+    loop (at: u64 = 0) {
+        if at + w > h {
+            break false
+        }
+        if std.text.eq_ignore_ascii_case(hay[at..at + w], needle) {
+            break true
+        }
+        continue(at + 1)
+    }
+}
+
+/// Whether `p` passes every active filter.
+pub fn matches(f: view Filters, p: view bloodtrail.record.Parsed) -> bool {
+    let r = p.record
+    if !f.levels.is_empty() && !f.levels.contains(r.level) {
+        return false
+    }
+    if f.min_level is .Some(ml) && bloodtrail.record.level_rank(r.level) < bloodtrail.record.level_rank(ml) {
+        return false
+    }
+    if f.regex is .Some(m) {
+        if !regex.is_match(m, r.line) {
+            return false
+        }
+    }
+    if !f.needle.is_empty() && !ci_contains(r.line, f.needle) {
+        return false
+    }
+    if f.since_ns is .Some(_) || f.until_ns is .Some(_) {
+        match r.ts_ns {
+            .None => {
+                if !f.keep_unstamped {
+                    return false
+                }
+            },
+            .Some(t) => {
+                if f.since_ns is .Some(s) {
+                    if t < s {
+                        return false
+                    }
+                }
+                if f.until_ns is .Some(u) {
+                    if t > u {
+                        return false
+                    }
+                }
+            },
+        }
+    }
+    if !f.trace_id.is_empty() {
+        let hit = if p.fields is .Some(fv) { bloodtrail.record.json_field_contains(fv, f.trace_id) } else { false }
+        if !hit && !r.line.contains(f.trace_id) {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,929 @@
+/// The interactive terminal UI: a retained-frame log viewer over `pkg/tui` with a
+/// virtualized scrollback (`tui.VList`), level filter bar, search input with persisted
+/// history, pause/resume, bookmarks, expandable records and a help overlay.
+namespace bloodtrail.tuiapp
+
+/// Messages into the update loop: batches of lines from the feeder task,
+/// end-of-stream, and level-filter button presses.
+pub enum Msg {
+    Lines { lines: Vec<str> }
+    Done
+    SetLevel { min_rank: u64 }
+}
+
+/// Scrollback cap: records held in memory before the front half is dropped.
+pub const MAX_ROWS: u64 = 100_000
+/// Rows kept after an overflow rebuild.
+pub const KEEP_ROWS: u64 = 50_000
+/// Lines batched per feeder message.
+pub const BATCH: u64 = 256
+/// Chrome rows above the log list (status, search, levels, hints).
+pub const CHROME_ROWS: i64 = 4
+/// Search history entries persisted.
+pub const HISTORY_CAP: u64 = 50
+/// Bookmarks persisted.
+pub const BOOKMARK_CAP: u64 = 200
+
+/// The viewer's whole state. `tui.run` requires `Storable`; every field is plain data.
+pub struct State {
+    /// Raw log lines, newest last, capped at `MAX_ROWS`.
+    pub records: Vec<str>
+    /// Indices into `records` that pass the active filters, in order.
+    pub visible: Vec<u64>
+    /// Row heights (one per visible record) for virtualized scrolling.
+    pub list: tui.VList
+    /// Highlighted row, an index into `visible`.
+    pub cursor: u64
+    /// Minimum level rank shown (0 = all; 3/4/5 = INFO+/WARN+/ERROR+).
+    pub min_rank: u64
+    /// Active search query ("" = none), case-insensitive substring.
+    pub query: str
+    /// The search input's editable state.
+    pub search: tui.TextInputState
+    /// Whether keystrokes currently edit the search input.
+    pub search_active: bool
+    /// Past queries, newest last, persisted across sessions.
+    pub history: Vec<str>
+    /// Position while cycling history with Up/Down.
+    pub hist_pos: Option<u64>
+    /// Paused: incoming lines are held in `pending` instead of appended.
+    pub paused: bool
+    pub pending: Vec<str>
+    /// The finite stream ended (footer shows EOF).
+    pub done: bool
+    /// Bookmarked raw lines, oldest first, persisted.
+    pub bookmarks: Vec<str>
+    /// Bookmark membership (same strings as `bookmarks`).
+    pub bookmark_set: Set<str>
+    /// Bookmarks panel open.
+    pub bookmarks_open: bool
+    /// Expanded record: an index into `visible`.
+    pub detail: Option<u64>
+    /// Help overlay open.
+    pub help: bool
+    /// Light theme requested.
+    pub light: bool
+    /// Files being watched, for the status bar.
+    pub source_label: str
+    /// Total lines received from the feeder.
+    pub lines_seen: u64
+    /// Log list viewport height in rows, refreshed by `app_draw`.
+    pub viewport_h: i64
+}
+
+/// A fresh viewer over `source_label`.
+pub fn State.new(move source_label: str) -> State {
+    let list = tui.VList.new(1024)
+    tui.VList.set_follow_tail(mut list, true, 20)
+    State {
+        records: Vec.new<str>(),
+        visible: Vec.new<u64>(),
+        list,
+        cursor: 0,
+        min_rank: 0,
+        query: "",
+        search: tui.TextInputState.single_line(),
+        search_active: false,
+        history: Vec.new<str>(),
+        hist_pos: .None,
+        paused: false,
+        pending: Vec.new<str>(),
+        done: false,
+        bookmarks: Vec.new<str>(),
+        bookmark_set: Set.new<str>(),
+        bookmarks_open: false,
+        detail: .None,
+        help: false,
+        light: false,
+        source_label,
+        lines_seen: 0,
+        viewport_h: 20,
+    }
+}
+
+/// Whether `line` passes the level and search filters.
+pub fn line_matches(s: view State, line: str) -> bool {
+    if s.min_rank > 0 {
+        let p = bloodtrail.record.parse_line(line)
+        if bloodtrail.record.level_rank(p.record.level) < s.min_rank {
+            return false
+        }
+    }
+    if !s.query.is_empty() && !bloodtrail.filter.ci_contains(line, s.query) {
+        return false
+    }
+    true
+}
+
+/// The viewport height in use, never below one row.
+fn vh(s: view State) -> i64 {
+    if s.viewport_h < 1 { 1 } else { s.viewport_h }
+}
+
+/// Keep the view glued to the newest row while tail-following.
+fn follow_bottom(mut s: State) {
+    if tui.VList.is_following_tail(s.list) {
+        let total = tui.VList.total_rows(s.list)
+        tui.VList.scroll_to(mut s.list, total, vh(s))
+        if s.visible.len() > 0 {
+            s.cursor = s.visible.len() - 1
+        }
+    }
+}
+
+/// Append one line to `records` and, when it matches, to the visible view.
+pub fn append_line(mut s: State, line: str) {
+    s.lines_seen += 1
+    s.records.push(line.clone())
+    if line_matches(s, line) {
+        let idx = s.records.len() - 1
+        s.visible.push(idx)
+        let _ = tui.VList.push(mut s.list, 1)
+        follow_bottom(mut s)
+    }
+    enforce_cap(mut s)
+}
+
+/// Drop the front of the scrollback on overflow, then rebuild the visible view.
+fn enforce_cap(mut s: State) {
+    if s.records.len() > MAX_ROWS {
+        let kept = s.records.slice(KEEP_ROWS, s.records.len() - KEEP_ROWS)
+        s.records = move kept
+        if s.pending.len() > MAX_ROWS {
+            let keptp = s.pending.slice(KEEP_ROWS, s.pending.len() - KEEP_ROWS)
+            s.pending = move keptp
+        }
+        rebuild_visible(mut s)
+    }
+}
+
+/// Recompute `visible` and the height list from `records` under the active filters.
+pub fn rebuild_visible(mut s: State) {
+    let vis: Vec<u64> = []
+    for i in 0..s.records.len() {
+        let .Some(line) = s.records.get_view(i) else { continue }
+        if line_matches(s, line) {
+            vis.push(i)
+        }
+    }
+    s.visible = move vis
+    s.list = tui.VList.new(1024)
+    for _ in 0..s.visible.len() {
+        let _ = tui.VList.push(mut s.list, 1)
+    }
+    s.cursor = if s.visible.len() > 0 { s.visible.len() - 1 } else { 0 }
+    tui.VList.set_follow_tail(mut s.list, true, vh(s))
+    follow_bottom(mut s)
+}
+
+/// The level-filter label for the status bar.
+pub fn level_label(min_rank: u64) -> str {
+    match min_rank {
+        3 => "INFO+",
+        4 => "WARN+",
+        5 => "ERROR+",
+        _ => "ALL",
+    }
+}
+
+/// Scroll the list so the cursor row is on screen.
+fn keep_cursor_visible(mut s: State) {
+    let top = tui.VList.top(s.list, s.cursor)
+    let off = tui.VList.offset(s.list)
+    if top < off {
+        tui.VList.scroll_to(mut s.list, top, vh(s))
+    } else {
+        let bottom = off + vh(s)
+        if top >= bottom {
+            tui.VList.scroll_to(mut s.list, top + 1 - vh(s), vh(s))
+        }
+    }
+}
+
+/// Move the cursor by `delta` rows, leaving tail-follow mode.
+fn move_cursor(mut s: State, delta: i64) {
+    if s.visible.len() == 0 {
+        return
+    }
+    tui.VList.set_follow_tail(mut s.list, false, vh(s))
+    let at = s.cursor.to_i64() + delta
+    let clamped = std.num.clamp(at, 0, (s.visible.len() - 1).to_i64())
+    s.cursor = clamped.to_u64()
+    keep_cursor_visible(mut s)
+}
+
+/// Toggle a bookmark on the cursor row.
+fn toggle_bookmark(mut s: State) {
+    let .Some(idx) = s.visible.get_cloned(s.cursor) else { return }
+    let .Some(line) = s.records.get_view(idx) else { return }
+    if s.bookmark_set.contains(line) {
+        s.bookmark_set.remove(line)
+        let at: Option<u64> = loop (i: u64 = 0) {
+            if i >= s.bookmarks.len() {
+                break .None
+            }
+            let .Some(b) = s.bookmarks.get_view(i) else { continue(i + 1) }
+            if b == line {
+                break .Some(i)
+            }
+            continue(i + 1)
+        }
+        if at is .Some(i) {
+            let removed: Option<str> = try {
+                .Some(s.bookmarks.swap_remove(i)?)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            let _ = removed
+        }
+    } else {
+        let owned = line.to_owned()
+        s.bookmark_set.insert(owned.clone())
+        s.bookmarks.push(move owned)
+        if s.bookmarks.len() > BOOKMARK_CAP {
+            let .Some(oldest) = s.bookmarks.get_view(0) else { return }
+            s.bookmark_set.remove(oldest)
+            let rest = s.bookmarks.slice(1, s.bookmarks.len() - 1)
+            s.bookmarks = move rest
+        }
+    }
+}
+
+/// Cycle the level filter: ALL -> INFO+ -> WARN+ -> ERROR+ -> ALL.
+fn cycle_level(mut s: State) -> tui.Action {
+    let next = match s.min_rank {
+        0 => 3,
+        3 => 4,
+        4 => 5,
+        _ => 0,
+    }
+    app_update(mut s, Msg.SetLevel { min_rank: next })
+}
+
+/// Close the top-most overlay, if any. Whether anything closed.
+fn close_overlay(mut s: State) -> bool {
+    if s.detail is .Some(_) {
+        s.detail = .None
+        return true
+    }
+    if s.bookmarks_open {
+        s.bookmarks_open = false
+        return true
+    }
+    if s.help {
+        s.help = false
+        return true
+    }
+    false
+}
+
+/// The update loop: apply one message to the state.
+pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Lines { lines } => {
+            if s.paused {
+                for line in lines {
+                    s.pending.push(line.clone())
+                }
+                if s.pending.len() > MAX_ROWS {
+                    let keptp = s.pending.slice(KEEP_ROWS, s.pending.len() - KEEP_ROWS)
+                    s.pending = move keptp
+                }
+            } else {
+                for line in lines {
+                    append_line(mut s, line)
+                }
+            }
+            .Redraw
+        },
+        .Done => {
+            s.done = true
+            .Redraw
+        },
+        .SetLevel { min_rank } => {
+            s.min_rank = min_rank
+            rebuild_visible(mut s)
+            .Redraw
+        },
+    }
+}
+
+/// Handle one terminal event: keyboard shortcuts, search editing, scrolling, wheel.
+pub fn app_on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    match ev {
+        terminal.Event.Resize { cols: _, rows, width: _, height: _, inband: _ } => {
+            s.viewport_h = std.num.clamp(rows.to_i64() - CHROME_ROWS, 1, 4096)
+            follow_bottom(mut s)
+            keep_cursor_visible(mut s)
+            .Redraw
+        },
+        terminal.Event.Key { code, mods, kind, key: _, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if (mods & terminal.MOD_CTRL) != 0 || (mods & terminal.MOD_ALT) != 0 {
+                return .None
+            }
+            on_key(mut s, code)
+        },
+        terminal.Event.Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                tui.VList.set_follow_tail(mut s.list, false, vh(s))
+                tui.VList.scroll_by(mut s.list, -3, vh(s))
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                tui.VList.scroll_by(mut s.list, 3, vh(s))
+                let total = tui.VList.total_rows(s.list)
+                if tui.VList.offset(s.list) >= total - vh(s) {
+                    tui.VList.set_follow_tail(mut s.list, true, vh(s))
+                    follow_bottom(mut s)
+                }
+                return .Redraw
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Keyboard routing: search-editing keys while the input is active, global shortcuts otherwise.
+fn on_key(mut s: State, code: u32) -> tui.Action {
+    if s.search_active {
+        return on_search_key(mut s, code)
+    }
+    if code == 'q' {
+        return .Quit
+    }
+    if code == 'p' {
+        s.paused = !s.paused
+        if !s.paused && !s.pending.is_empty() {
+            let held = s.pending.slice(0, s.pending.len())
+            s.pending = Vec.new<str>()
+            for line in held {
+                append_line(mut s, line)
+            }
+        }
+        return .Redraw
+    }
+    if code == 'b' {
+        toggle_bookmark(mut s)
+        return .Redraw
+    }
+    if code == 'B' {
+        s.bookmarks_open = !s.bookmarks_open
+        return .Redraw
+    }
+    if code == '?' {
+        s.help = !s.help
+        return .Redraw
+    }
+    if code == 't' {
+        s.light = !s.light
+        return .Redraw
+    }
+    if code == 'l' {
+        return cycle_level(mut s)
+    }
+    if code == '/' {
+        s.search_active = true
+        return .Redraw
+    }
+    if code == 'g' {
+        if s.visible.len() > 0 {
+            tui.VList.set_follow_tail(mut s.list, false, vh(s))
+            s.cursor = 0
+            tui.VList.scroll_to(mut s.list, 0, vh(s))
+        }
+        return .Redraw
+    }
+    if code == 'G' {
+        if s.visible.len() > 0 {
+            tui.VList.set_follow_tail(mut s.list, true, vh(s))
+            s.cursor = s.visible.len() - 1
+            follow_bottom(mut s)
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || code == 'k' {
+        move_cursor(mut s, -1)
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN || code == 'j' {
+        move_cursor(mut s, 1)
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        move_cursor(mut s, -vh(s))
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        move_cursor(mut s, vh(s))
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.visible.len() > 0 {
+            s.detail = .Some(s.cursor)
+            return .Redraw
+        }
+        return .None
+    }
+    if code == terminal.KEY_ESCAPE {
+        if close_overlay(mut s) {
+            return .Redraw
+        }
+        return .None
+    }
+    .None
+}
+
+/// Keys while the search input is active: Up/Down cycle history, Enter applies,
+/// Esc closes; everything else edits the input.
+fn on_search_key(mut s: State, code: u32) -> tui.Action {
+    if code == terminal.KEY_ENTER {
+        let q = tui.TextInputState.text(s.search)
+        s.query = q.clone()
+        let dup = if s.history.len() > 0 {
+            (s.history.get_cloned(s.history.len() - 1) ?? "") == q
+        } else {
+            false
+        }
+        if !q.is_empty() && !dup {
+            s.history.push(move q)
+            if s.history.len() > HISTORY_CAP {
+                let rest = s.history.slice(1, s.history.len() - 1)
+                s.history = move rest
+            }
+        }
+        s.hist_pos = .None
+        s.search_active = false
+        tui.TextInputState.set_text(mut s.search, "")
+        rebuild_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.search_active = false
+        s.hist_pos = .None
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        if s.history.len() == 0 {
+            return .None
+        }
+        let at = match s.hist_pos {
+            .Some(p) => if p > 0 { p - 1 } else { 0 },
+            .None => s.history.len() - 1,
+        }
+        s.hist_pos = .Some(at)
+        let entry = s.history.get_cloned(at) ?? ""
+        tui.TextInputState.set_text(mut s.search, entry)
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        let .Some(p) = s.hist_pos else { return .None }
+        if p + 1 < s.history.len() {
+            s.hist_pos = .Some(p + 1)
+            let entry = s.history.get_cloned(p + 1) ?? ""
+            tui.TextInputState.set_text(mut s.search, entry)
+        } else {
+            s.hist_pos = .None
+            tui.TextInputState.set_text(mut s.search, "")
+        }
+        return .Redraw
+    }
+    let action = tui.TextInputState.handle_key(mut s.search, tui.KeyEvent { code })
+    match action {
+        .Changed => .Redraw,
+        _ => .None,
+    }
+}
+
+/// The theme pen for a level.
+fn level_style(th: tui.Theme, l: bloodtrail.record.Level) -> tui.Style {
+    let pen = match l {
+        .Error | .Fatal => th.danger,
+        .Warn => th.warn,
+        .Info => th.ok,
+        .Debug => th.quiet,
+        .Trace => th.faint,
+        .Unknown => th.text,
+    }
+    tui.Style.from_pen(pen)
+}
+
+/// External text made terminal-safe (cloned only when a hazard is present).
+fn safe_span_text(raw: str) -> str {
+    if terminal.has_term_hazard(raw) {
+        terminal.sanitize(raw)
+    } else {
+        raw.clone()
+    }
+}
+
+/// The whole screen, drawn from `s`. Repeatable across render passes.
+pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
+    let th0 = v.theme()
+    let want_light = s.light
+    let is_light = th0.mode is ui.tokens.Theme.Light
+    if want_light != is_light {
+        let next = if want_light { tui.Theme.light(th0.depth) } else { tui.Theme.dark(th0.depth) }
+        let _ = v.swap_theme(move next)
+    }
+    let th = v.theme()
+    let vh_now = std.num.clamp(v.height().to_i64() - CHROME_ROWS, 1, 4096)
+    s.viewport_h = vh_now
+
+    let left = "${s.source_label} · ${s.lines_seen} lines · ${s.visible.len()} shown"
+    let mode = if s.paused {
+        "PAUSED (${s.pending.len()} held)"
+    } else if s.done {
+        "EOF"
+    } else {
+        "LIVE"
+    }
+    let right = "$mode · ${level_label(s.min_rank)}"
+    if !s.query.is_empty() {
+        right.push(" · /${s.query}")
+    }
+    if s.bookmarks.len() > 0 {
+        right.push(" · ${s.bookmarks.len()}\u{2605}")
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { v =>
+        tui.kit.status_bar(mut v, "status", left, right)
+        v.row_keyed("searchrow", tui.Box { width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), align: .Center }) { v =>
+            v.text("/", tui.TextOptions { dim: true, bold: s.search_active })
+            tui.text_input(mut v, "search", mut s.search, "search: Enter applies, Esc closes", tui.TextInputOptions {
+                border_color: if s.search_active { th.border_focus } else { th.border },
+            })
+        }
+        v.row_keyed("levels", tui.Box { width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), align: .Center }) { v =>
+            let labels: Vec<str> = ["ALL", "INFO+", "WARN+", "ERROR+"]
+            let ranks: Vec<u64> = [0, 3, 4, 5]
+            for i in 0..labels.len() {
+                let rank = ranks.get_cloned(i) ?? 0
+                let active = s.min_rank == rank
+                v.button("lvl$i", labels.get_cloned(i) ?? "", Msg.SetLevel { min_rank: rank }, tui.ButtonOptions {
+                    background: if active { th.selected } else { th.raised },
+                    bold: active,
+                })
+            }
+        }
+        v.row_keyed("hints", tui.Box { width: .Fill, height: .fixed(1), padding: .x(1) }) { v =>
+            v.text("/:search  l:level  p:pause  b:bookmark  B:bookmarks  Enter:expand  ?:help  t:theme  q:quit", tui.TextOptions { dim: true })
+        }
+        let vr = tui.VList.visible_range(s.list, vh_now, 2)
+        let off = vr.offset_y - vr.first_y
+        v.scroll("logs", tui.Scroll { width: .Fill, height: .Fill, offset_y: off.to_u32(), scrollbar: true }) { v =>
+            if s.visible.len() == 0 {
+                v.text(if s.done { "  no matching records (stream ended)" } else { "  waiting for records..." }, tui.TextOptions { dim: true })
+            }
+            for i in vr.first..vr.end {
+                let idx = s.visible.get_cloned(i) ?? 0
+                let raw = s.records.get_cloned(idx) ?? ""
+                let p = bloodtrail.record.parse_line(raw)
+                let r = p.record
+                let selected = i == s.cursor
+                v.row(tui.Box { width: .Fill, height: .fixed(1), background: if selected { th.selected } else { th.base } }) { v =>
+                    v.rich(tui.TextOptions { width: .Fill, cut: .Right }) { v =>
+                        let dim = tui.Style { dim: true }
+                        let ts = r.ts_ns
+                        if ts is .Some(t) {
+                            v.span("${bloodtrail.render.short_time(t)} ", dim)
+                        }
+                        let lv_style = level_style(th, r.level)
+                        v.span("${bloodtrail.render.level_tag(r.level)} ", lv_style)
+                        v.span(safe_span_text(bloodtrail.record.display_message(r).to_owned()), tui.Style.from_pen(th.text))
+                    }
+                }
+            }
+        }
+    }
+
+    if s.detail is .Some(vi) {
+        let idx = s.visible.get_cloned(vi) ?? 0
+        let raw = s.records.get_cloned(idx) ?? ""
+        let p = bloodtrail.record.parse_line(raw)
+        let w = std.num.max<u16>(20, v.width() - 8)
+        let h = std.num.max<u16>(6, v.height() - 4)
+        tui.kit.modal(mut v, "detail", "record", tui.Overlay { width: .fixed(w), height: .fixed(h), background: th.overlay, padding: .all(1) }) { v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+                let when = match p.record.ts_ns {
+                    .Some(t) => bloodtrail.render.short_time(t),
+                    .None => "-",
+                }
+                v.text("level ${bloodtrail.record.level_name(p.record.level)} · $when · ${p.record.source}", tui.TextOptions { dim: true })
+                let body = match (try std.json.format_pretty(raw)) {
+                    .Ok(pretty) => pretty,
+                    .Err(_) => raw.clone(),
+                }
+                v.scroll("detailscroll", tui.Scroll { width: .Fill, height: .Fill, scrollbar: true }) { v =>
+                    v.text_untrusted(body, tui.TextOptions { wrap: true })
+                }
+                v.text("Esc closes", tui.TextOptions { dim: true })
+            }
+        }
+    }
+    if s.bookmarks_open {
+        let w = std.num.max<u16>(30, v.width() - 12)
+        let h = std.num.max<u16>(6, v.height() - 6)
+        tui.kit.modal(mut v, "bookmarks", "bookmarks (${s.bookmarks.len()})", tui.Overlay { width: .fixed(w), height: .fixed(h), background: th.overlay, padding: .all(1) }) { v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+                if s.bookmarks.len() == 0 {
+                    v.text("no bookmarks yet: move to a row and press b", tui.TextOptions { dim: true })
+                }
+                let shown = std.num.min(s.bookmarks.len(), 30)
+                for i in 0..shown {
+                    let b = s.bookmarks.get_cloned(i) ?? ""
+                    let end = std.num.min(b.len(), 100)
+                    v.text_untrusted("${i + 1}. ${b[0..end]}", tui.TextOptions { cut: .Right })
+                }
+                v.text("b removes the bookmark on the selected row · Esc closes", tui.TextOptions { dim: true })
+            }
+        }
+    }
+    if s.help {
+        let w = std.num.max<u16>(40, v.width() - 16)
+        tui.kit.modal(mut v, "help", "keybindings", tui.Overlay { width: .fixed(w), height: .fixed(16), background: th.overlay, padding: .all(1) }) { v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+                let hint = tui.Style.from_pen(th.accent)
+                v.rich(tui.TextOptions { width: .Fill }) { v =>
+                    v.span("/", hint)
+                    v.span(" search (Enter applies, Esc closes, Up/Down history)")
+                }
+                v.text("l        cycle level filter (ALL / INFO+ / WARN+ / ERROR+)")
+                v.text("p        pause / resume (paused lines are held, not lost)")
+                v.text("b        bookmark the selected row, B toggles this list")
+                v.text("Enter    expand the selected record (pretty JSON)")
+                v.text("j k up/dn move selection      PgUp/PgDn  page")
+                v.text("g / G    jump to top / bottom (G resumes tail-follow)")
+                v.text("t        toggle dark / light theme")
+                v.text("?        this help           q  quit")
+                v.text("mouse: wheel scrolls, click the level buttons", tui.TextOptions { dim: true })
+            }
+        }
+    }
+}
+
+/// Persisted viewer state: search history and bookmarks.
+@derive(std.Json)
+pub struct Persisted {
+    pub history: Vec<str>
+    pub bookmarks: Vec<str>
+}
+
+/// The state file path under the platform data dir.
+pub fn state_file_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? "${home}/.local/share"
+    "${base}/bloodtrail/state.json"
+}
+
+/// Load history and bookmarks into `s`; a missing or corrupt file is not an error.
+pub fn load_persisted(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let path = state_file_path()
+    let t: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let parsed: Result<Persisted, std.json.Bad> = try std.json.decode<Persisted>(t)
+    let .Ok(pf) = parsed else { return }
+    for i in 0..std.num.min(pf.history.len(), HISTORY_CAP) {
+        let .Some(q) = pf.history.get_view(i) else { continue }
+        s.history.push(q.to_owned())
+    }
+    for i in 0..std.num.min(pf.bookmarks.len(), BOOKMARK_CAP) {
+        let .Some(b) = pf.bookmarks.get_view(i) else { continue }
+        if !s.bookmark_set.contains(b) {
+            let owned = b.to_owned()
+            s.bookmark_set.insert(owned.clone())
+            s.bookmarks.push(move owned)
+        }
+    }
+}
+
+/// Save history and bookmarks to the data dir.
+pub fn save_persisted(s: view State) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = state_file_path()
+    let dir: Option<str> = try std.path.parent(path)
+    let .Some(d) = dir else { return }
+    std.sys.Fs.make_dir_all(d)?
+    let history = s.history.slice(0, s.history.len())
+    let bookmarks = s.bookmarks.slice(0, s.bookmarks.len())
+    std.sys.write_text(path, std.json.encode<Persisted>(Persisted { history, bookmarks }))?
+}
+
+/// Send `msg`, waking the UI thread; `false` when the channel is closed (quit).
+fn send_msg(ch: std.sync.Channel<Msg>, move msg: Msg, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+    let sent = std.sync.Channel.send(ch, move msg)
+    match move sent {
+        .Ok(_) => {
+            let _ = terminal.Waker.wake(waker)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Stream every file to completion, then report `Done`.
+fn feed_finite(move files: Vec<str>, ch: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } fails { std.sys.IoError, std.io.TooLong } {
+    for f in files {
+        let opened: Option<bloodtrail.scan.Tail> = try {
+            .Some(bloodtrail.scan.Tail.open(f)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(t) = opened else { continue }
+        let outcome = loop (tail: bloodtrail.scan.Tail = t, batch: Vec<str> = Vec.new<str>()) {
+            let pair: (bloodtrail.scan.Tail, bloodtrail.scan.Event) = try {
+                bloodtrail.scan.Tail.step(move tail)?
+            } catch {
+                err => fail err,
+            }
+            let (t2, ev) = pair
+            match ev {
+                .Line { line } => {
+                    batch.push(move line)
+                    if batch.len() >= BATCH {
+                        if !send_msg(ch, Msg.Lines { lines: move batch }, waker) {
+                            bloodtrail.scan.Tail.close(move t2)
+                            break false
+                        }
+                        continue(move t2, Vec.new<str>())
+                    }
+                    continue(move t2, move batch)
+                },
+                _ => {
+                    bloodtrail.scan.Tail.close(move t2)
+                    break send_msg(ch, Msg.Lines { lines: move batch }, waker)
+                },
+            }
+        }
+        let alive = outcome
+        if !alive {
+            return
+        }
+    }
+    let _ = send_msg(ch, Msg.Done, waker)
+}
+
+/// Follow every file forever (rotation-safe), sending each poll round's lines in batches.
+fn feed_follow(move files: Vec<str>, ch: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { std.sys.IoError, std.io.TooLong } {
+    let stack: Vec<bloodtrail.scan.Tail> = []
+    defer bloodtrail.scan.close_tails(move stack)
+    for f in files {
+        stack.push(bloodtrail.scan.Tail.open(f)?)
+    }
+    loop {
+        let alive = true
+        let saw = 0
+        let n = stack.len()
+        for _ in 0..n {
+            if stack.is_empty() || !alive {
+                break
+            }
+            let popped: Option<bloodtrail.scan.Tail> = try {
+                .Some(stack.pop()?)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            let .Some(t) = popped else { continue }
+            let outcome: Option<Vec<str>> = loop (tail: bloodtrail.scan.Tail = t, batch: Vec<str> = Vec.new<str>()) {
+                let pair: (bloodtrail.scan.Tail, bloodtrail.scan.Event) = try {
+                    bloodtrail.scan.Tail.step(move tail)?
+                } catch {
+                    err => fail err,
+                }
+                let (t2, ev) = pair
+                match ev {
+                    .Line { line } => {
+                        batch.push(move line)
+                        if batch.len() >= BATCH {
+                            if !send_msg(ch, Msg.Lines { lines: move batch }, waker) {
+                                bloodtrail.scan.Tail.close(move t2)
+                                break .None
+                            }
+                            continue(move t2, Vec.new<str>())
+                        }
+                        continue(move t2, move batch)
+                    },
+                    .Idle => {
+                        stack.push(move t2)
+                        break .Some(move batch)
+                    },
+                    .Eof => {
+                        bloodtrail.scan.Tail.close(move t2)
+                        break .Some(move batch)
+                    },
+                    _ => continue(move t2, move batch),
+                }
+            }
+            match outcome {
+                .Some(rest) => {
+                    if !rest.is_empty() {
+                        saw += rest.len()
+                        if !send_msg(ch, Msg.Lines { lines: move rest }, waker) {
+                            alive = false
+                        }
+                    }
+                },
+                .None => {
+                    alive = false
+                },
+            }
+        }
+        if !alive {
+            return
+        }
+        if saw == 0 {
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+        continue
+    }
+}
+
+/// The feeder task body: stream the files into the message channel.
+pub fn feed_task(move files: Vec<str>, follow: bool, ch: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { std.sys.IoError, std.io.TooLong } {
+    if !follow {
+        feed_finite(move files, ch, waker)?
+    } else {
+        feed_follow(move files, ch, waker)?
+    }
+}
+
+/// How the interactive viewer should run.
+@derive(std.Copy)
+pub struct TuiOptions {
+    /// Follow files like `tail -f` (rotation-safe) instead of scanning to EOF.
+    pub follow: bool
+    /// Start in the light theme.
+    pub light: bool
+}
+
+/// Run the interactive viewer over `files` until the user quits. A feeder task
+/// streams lines in; history and bookmarks persist to the data dir.
+pub fn launch(move files: Vec<str>, opts: TuiOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let label = std.text.join(files, ", ")
+    let state = State.new(label)
+    bloodtrail.tuiapp.load_persisted(mut state)
+    if opts.light {
+        state.light = true
+    }
+    let theme_mode = if opts.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let config = tui.RunConfig { title: "bloodtrail" }
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<Msg>(80, 24, theme_mode, caps, config)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let inbox = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(move inbox)
+    // The file list reaches the worker through a channel: fork jobs cannot capture
+    // non-Copy outer locals.
+    let boot = std.sync.Channel.new<Vec<str>>(1)
+    let _ = std.sync.Channel.send(boot, move files)
+    defer std.sync.Channel.release(move boot)
+    let status = 0
+    scope {
+        let waker = terminal.WakeChannel.waker(wch)
+        let feeder = fork {
+            let got: Result<Vec<str>, std.sync.ChannelClosed> = try std.sync.Channel.recv(boot)
+            match move got {
+                .Ok(fs) => {
+                    let fed: u8 = try {
+                        feed_task(move fs, opts.follow, inbox, waker)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => 1u8,
+                        std.io.TooLong { .. } => 1u8,
+                    }
+                    fed
+                },
+                .Err(_) => 1u8,
+            }
+        }
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wch,
+            inbox,
+            { mut s, mut v => app_draw(mut s, mut v) },
+            { mut s, move m => app_update(mut s, move m) },
+            { mut s, ev, _ => app_on_event(mut s, ev) },
+        )
+        std.sync.Channel.close(inbox)
+        let _ = std.tasks.Task.join(move feeder)
+    }
+    let saved = try {
+        save_persisted(state)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !saved {
+        std.sys.Stdio.eprintln("bloodtrail: could not save history/bookmarks to ${state_file_path()}")
+    }
+    if status == 0 { 0 } else { 1 }
+}

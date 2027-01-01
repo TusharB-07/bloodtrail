@@ -1,0 +1,298 @@
+/// Streaming file reading with follow, rotation and truncation detection, plus a
+/// chronological k-way merge across files. Memory stays bounded: one line at a time.
+namespace bloodtrail.scan
+
+/// One event from advancing a tail.
+pub enum Event {
+    /// A complete line, terminator stripped, as lossy UTF-8.
+    Line { line: str }
+    /// The file was replaced (inode changed); reopened from the start.
+    Rotated { path: str }
+    /// The file shrank (truncation); reopened from the start.
+    Truncated { path: str }
+    /// Caught up: nothing new right now (poll again later).
+    Idle
+    /// End of input: the file disappeared or the tail was closed.
+    Eof
+}
+
+/// The largest single line accepted (10 MB); longer lines fail `std.io.TooLong`.
+pub const MAX_LINE_BYTES: u64 = 10 * 1024 * 1024
+
+/// A streaming reader over one open file, aware of position, size and identity.
+/// The `FdLineReader` owns the descriptor.
+pub struct Tail {
+    priv path: str
+    priv reader: std.io.FdLineReader
+    priv pos: u64
+    priv inode: u64
+    priv open_: bool
+}
+
+/// Open `path` for streaming, recording its identity for rotation detection.
+pub fn Tail.open(path: str) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let f = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let reader = std.io.FdLineReader.new(move f, path, std.io.Options.bounded(MAX_LINE_BYTES))
+    Tail { path: path.clone(), reader, pos: st.len, inode: st.inode, open_: true }
+}
+
+/// The tail's path.
+pub fn Tail.path(t: view Tail) -> str {
+    t.path.clone()
+}
+
+/// Advance by one event, returning the advanced tail.
+pub fn Tail.step(move t: Tail) -> (Tail, Event) needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    if !t.open_ {
+        return (move t, .Eof)
+    }
+    let Tail { path, reader, pos, inode, open_ } = move t
+    let got: Option<Vec<u8>> = try {
+        std.io.FdLineReader.next_line_bytes(mut reader)?
+    } catch {
+        err => {
+            std.io.FdLineReader.close_quiet(move reader)
+            fail err
+        }
+    }
+    match got {
+        .Some(bytes) => {
+            let line = bloodtrail.record.lossy_utf8(bytes.view_of())
+            return (Tail { path, reader, pos, inode, open_ }, .Line { line })
+        },
+        .None => (),
+    }
+    // EOF on this handle: look at the file itself.
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = stat else {
+        let t2 = Tail { path, reader, pos, inode, open_: false }
+        return (move t2, .Eof)
+    }
+    if st.inode != inode {
+        let fresh = reopen_fresh(path)
+        let .Some(nt) = fresh else {
+            let t2 = Tail { path, reader, pos, inode, open_: false }
+            return (move t2, .Eof)
+        }
+        // The old descriptor dies with the old reader.
+        std.io.FdLineReader.close_quiet(move reader)
+        return (move nt, .Rotated { path: path.clone() })
+    }
+    if st.len < pos {
+        let fresh = reopen_fresh(path)
+        let .Some(nt) = fresh else {
+            let t2 = Tail { path, reader, pos, inode, open_: false }
+            return (move t2, .Eof)
+        }
+        std.io.FdLineReader.close_quiet(move reader)
+        return (move nt, .Truncated { path: path.clone() })
+    }
+    if st.len > pos {
+        // Appended data past our offset: re-arm over the same descriptor.
+        let fd = std.io.FdLineReader.into_fd(move reader)
+        let reader2 = std.io.FdLineReader.new(move fd, path, std.io.Options.bounded(MAX_LINE_BYTES))
+        let got2: Option<Vec<u8>> = try {
+            std.io.FdLineReader.next_line_bytes(mut reader2)?
+        } catch {
+            err => {
+                std.io.FdLineReader.close_quiet(move reader2)
+                fail err
+            }
+        }
+        match got2 {
+            .Some(bytes) => {
+                let line = bloodtrail.record.lossy_utf8(bytes.view_of())
+                return (Tail { path, reader: reader2, pos: st.len, inode, open_ }, .Line { line })
+            },
+            .None => {
+                return (Tail { path, reader: reader2, pos: st.len, inode, open_ }, .Idle)
+            },
+        }
+    }
+    (Tail { path, reader, pos, inode, open_ }, .Idle)
+}
+
+/// A fresh handle over `path` from byte 0, keeping the caller's `inode` on failure.
+fn reopen_fresh(path: str) -> Option<Tail> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = stat else {
+        return .None
+    }
+    let fd: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(f) = fd else {
+        return .None
+    }
+    let reader = std.io.FdLineReader.new(move f, path, std.io.Options.bounded(MAX_LINE_BYTES))
+    .Some(Tail { path: path.clone(), reader, pos: st.len, inode: st.inode, open_: true })
+}
+
+/// Close the tail's descriptor.
+pub fn Tail.close(move t: Tail) needs { std.sys.Fs } {
+    let Tail { reader, .. } = move t
+    std.io.FdLineReader.close_quiet(move reader)
+}
+
+/// Whether `ev` carries a line.
+pub fn event_line(ev: view Event) -> Option<str> {
+    match ev {
+        .Line { line } => .Some(line.clone()),
+        _ => .None,
+    }
+}
+
+/// Chronological merge across open tails: the record with the smallest timestamp
+/// is emitted next; records without timestamps sort last, in stream order.
+/// Tails live in a stack (`pop`/`push` only; linear elements cannot be indexed out),
+/// with a parallel stack of peeked heads.
+pub struct Merge {
+    priv stack: Vec<Tail>
+    priv heads: Vec<Option<bloodtrail.record.Parsed>>
+}
+
+/// Open every path in `paths`; the first path that cannot open fails the merge.
+pub fn Merge.open(paths: Vec<str>) -> Merge needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Validate every path before opening any, so a bad path opens nothing.
+    for p in paths {
+        let _ = std.sys.Fs.stat(p)?
+    }
+    let stack: Vec<Tail> = []
+    errdefer close_tails(move stack)
+    for p in paths {
+        stack.push(Tail.open(p)?)
+    }
+    let heads = Vec.filled<Option<bloodtrail.record.Parsed>>(stack.len(), .None)
+    Merge { stack, heads }
+}
+
+/// Close every tail still held in `ts` (consumes the linear vector).
+pub fn close_tails(move ts: Vec<Tail>) needs { std.sys.Fs } {
+    Vec.drain_with<Tail>(move ts) { move t =>
+        bloodtrail.scan.Tail.close(move t)
+    }
+}
+
+/// Close every tail held by the merge.
+pub fn Merge.close(move m: Merge) needs { std.sys.Fs } {
+    let Merge { stack, heads } = move m
+    let _ = heads
+    close_tails(move stack)
+}
+
+/// The next merged record, or `.None` when every stream is exhausted. Takes and returns
+/// the merge so every open tail stays owned on every path.
+pub fn Merge.next(move m: Merge) -> (Merge, Option<bloodtrail.record.Parsed>) needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    let Merge { stack, heads } = move m
+    let n = stack.len()
+    let out_t: Vec<Tail> = []
+    let out_h: Vec<Option<bloodtrail.record.Parsed>> = []
+    for _ in 0..n {
+        if stack.is_empty() {
+            break
+        }
+        let popped_t: Option<Tail> = try {
+            .Some(stack.pop()?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let popped_h: Option<Option<bloodtrail.record.Parsed>> = try {
+            .Some(heads.pop()?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        match move popped_t {
+            .Some(t) => {
+                let head: Option<bloodtrail.record.Parsed> = match move popped_h {
+                    .Some(h) => h,
+                    .None => .None,
+                }
+                if head is .Some(_) {
+                    // Already holding a peeked record: pass the pair through.
+                    out_t.push(move t)
+                    out_h.push(move head)
+                } else {
+                    let pair: (Option<Tail>, Option<bloodtrail.record.Parsed>) = try {
+                        refill(move t)?
+                    } catch {
+                        err => {
+                            close_tails(move out_t)
+                            close_tails(move stack)
+                            fail err
+                        }
+                    }
+                    let (back, head2) = pair
+                    if head2 is .Some(_) {
+                        match move back {
+                            .Some(t2) => out_t.push(move t2),
+                            .None => (),
+                        }
+                        out_h.push(move head2)
+                    } else {
+                        // Stream over: the tail was closed; drop its slot.
+                        match move back {
+                            .Some(t) => bloodtrail.scan.Tail.close(move t),
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    close_tails(move stack)
+    // Pick the earliest-timestamped head; undated records sort last (stable by order).
+    let picked = loop (i: u64 = 0, best: u64 = 0, best_ts: i64 = 0, any: bool = false) {
+        if i >= out_h.len() {
+            break (any, best)
+        }
+        if out_h[i] is .Some(h) {
+            let ts = h.record.ts_ns ?? 9223372036854775807
+            if !any || ts < best_ts {
+                continue(i + 1, i, ts, true)
+            }
+        }
+        continue(i + 1, best, best_ts, any)
+    }
+    let (any, best) = picked
+    if !any {
+        return (Merge { stack: out_t, heads: out_h }, .None)
+    }
+    let slot = out_h.items.slice_mut(best, best + 1)
+    let taken = std.mem.take(mut slot[0])
+    (Merge { stack: out_t, heads: out_h }, taken)
+}
+
+/// Step a tail until it yields a record (closing it when the stream ends).
+fn refill(move t: Tail) -> (Option<Tail>, Option<bloodtrail.record.Parsed>) needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    loop (tail: Tail = t) {
+        let (t2, ev) = Tail.step(move tail)?
+        match ev {
+            .Line { line } => {
+                let p = bloodtrail.record.parse_line_from(line, Tail.path(t2))
+                break (.Some(move t2), .Some(move p))
+            },
+            .Idle => {
+                // Finite merge: caught up means this stream is done.
+                bloodtrail.scan.Tail.close(move t2)
+                break (.None, .None)
+            },
+            .Eof => {
+                bloodtrail.scan.Tail.close(move t2)
+                break (.None, .None)
+            },
+            _ => continue(move t2),
+        }
+    }
+}

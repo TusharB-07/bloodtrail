@@ -1,0 +1,237 @@
+/// Output rendering: colorized terminal lines, machine-readable JSON records, CSV export.
+namespace bloodtrail.render
+
+/// ANSI reset.
+pub const RESET: str = "\x1b[0m"
+/// ANSI dim.
+pub const DIM: str = "\x1b[2m"
+/// ANSI bold.
+pub const BOLD: str = "\x1b[1m"
+
+/// SGR color for a level (empty for unknown).
+pub fn level_color(l: bloodtrail.record.Level) -> str {
+    match l {
+        .Trace => "\x1b[90m",
+        .Debug => "\x1b[36m",
+        .Info => "\x1b[32m",
+        .Warn => "\x1b[33m",
+        .Error => "\x1b[31m",
+        .Fatal => "\x1b[1m\x1b[31m",
+        .Unknown => "",
+    }
+}
+
+/// Uppercase level name, padded to 5 (`FATAL`, `ERROR`, `WARN `, ...).
+pub fn level_tag(l: bloodtrail.record.Level) -> str {
+    let name = bloodtrail.record.level_name(l)
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        bytes.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    while bytes.len() < 5 {
+        bytes.push_byte(' ')
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { at: _ } => "UNKNO",
+    }
+}
+
+/// `HH:MM:SS.mmm` from nanoseconds, or the full RFC 3339 when the day is ambiguous.
+pub fn short_time(ts_ns: i64) -> str {
+    let secs = ts_ns / 1_000_000_000
+    let day = secs % 86400
+    let h = (day / 3600).to_u32()
+    let m = ((day % 3600) / 60).to_u32()
+    let sec = (day % 60).to_u32()
+    let ms = ((ts_ns % 1_000_000_000) / 1_000_000).to_u32()
+    let out = ""
+    push2(mut out, h)
+    out.push(":")
+    push2(mut out, m)
+    out.push(":")
+    push2(mut out, sec)
+    out.push(".")
+    push3(mut out, ms)
+    out
+}
+
+fn push2(mut out: str, v: u32) {
+    if v < 10 {
+        out.push("0")
+    }
+    out.push(std.text.show(v))
+}
+
+fn push3(mut out: str, v: u32) {
+    if v < 10 {
+        out.push("00")
+    } else if v < 100 {
+        out.push("0")
+    }
+    out.push(std.text.show(v))
+}
+
+/// One line for the terminal: `HH:MM:SS.mmm LEVEL message` with color when enabled.
+pub fn pretty(p: view bloodtrail.record.Parsed, color: bool) -> str {
+    let r = p.record
+    let out = ""
+    if r.ts_ns is .Some(t) {
+        let tsv = t
+        if color {
+            out.push("$DIM${short_time(tsv)}$RESET ")
+        } else {
+            out.push("${short_time(tsv)} ")
+        }
+    }
+    let tag = level_tag(r.level)
+    if color {
+        out.push("$BOLD${level_color(r.level)}$tag$RESET ")
+    } else {
+        out.push("$tag ")
+    }
+    out.push(bloodtrail.record.display_message(r))
+    out.push("\n")
+    out
+}
+
+/// Newline-delimited JSON record of what matched, for `--json`.
+pub fn json_record(p: view bloodtrail.record.Parsed) -> str {
+    let r = p.record
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{")
+    out.push_str("\"level\":")
+    push_json_str(mut out, bloodtrail.record.level_name(r.level))
+    out.push_str(",\"ts_ns\":")
+    if r.ts_ns is .Some(t) {
+        out.push_i64(t)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"ts\":")
+    if r.ts_ns is .Some(t) {
+        push_json_str(mut out, std.time.format_rfc3339(std.time.Timestamp { ns: t }))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"source\":")
+    push_json_str(mut out, r.source)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, bloodtrail.record.display_message(r))
+    out.push_str(",\"raw\":")
+    push_json_str(mut out, r.line)
+    if p.fields is .Some(f) {
+        if f is .Object { keys, values } {
+            out.push_str(",\"fields\":{")
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                push_json_str(mut out, keys[i])
+                out.push_str(":")
+                let v = values[i]
+                out.push_str(std.json.Value.encode(v))
+            }
+            out.push_str("}")
+        }
+    }
+    out.push_str("}\n")
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Agent mode (`--json-lines`): the JSON record plus matched-filter notes.
+pub fn agent_record(p: view bloodtrail.record.Parsed, f: view bloodtrail.filter.Filters) -> str {
+    let base = json_record(p)
+    // json_record ends with "}\n"; splice in the matched block before the closing brace.
+    let body = base[0..base.len() - 2]
+    let out = ""
+    out.push(body)
+    out.push(",\"matched\":{\"level\":")
+    let lv = f.levels.is_empty() || f.levels.contains(p.record.level)
+    out.push(if lv { "true" } else { "false" })
+    out.push(",\"search\":")
+    out.push(if f.needle.is_empty() || bloodtrail.filter.ci_contains(p.record.line, f.needle) { "true" } else { "false" })
+    out.push(",\"regex\":")
+    out.push(if f.regex is .Some(m) { if regex.is_match(m, p.record.line) { "true" } else { "false" } } else { "false" })
+    out.push(",\"trace\":")
+    let hit = if !f.trace_id.is_empty() {
+        let jh = if p.fields is .Some(fv) { bloodtrail.record.json_field_contains(fv, f.trace_id) } else { false }
+        jh || p.record.line.contains(f.trace_id)
+    } else {
+        false
+    }
+    out.push(if hit { "true" } else { "false" })
+    out.push("}}\n")
+    out
+}
+
+/// RFC 4180 CSV field quoting.
+pub fn csv_escape(s: str) -> str {
+    let needs = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs {
+        return s.clone()
+    }
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\"\"")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// CSV row: `timestamp,level,source,message,raw`.
+pub fn csv_record(p: view bloodtrail.record.Parsed) -> str {
+    let r = p.record
+    let ts = match r.ts_ns {
+        .Some(t) => std.time.format_rfc3339(std.time.Timestamp { ns: t }),
+        .None => "",
+    }
+    let out = ""
+    out.push(csv_escape(ts))
+    out.push(",")
+    out.push(csv_escape(bloodtrail.record.level_name(r.level)))
+    out.push(",")
+    out.push(csv_escape(r.source))
+    out.push(",")
+    out.push(csv_escape((bloodtrail.record.display_message(r)).to_owned()))
+    out.push(",")
+    out.push(csv_escape(r.line))
+    out.push("\n")
+    out
+}
+
+/// Escape `s` as a JSON string body (with quotes).
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + v - 10 }
+}

@@ -1,0 +1,388 @@
+/// Headless tests for the interactive TUI via `tui.TestApp`: draw output, state
+/// transitions on key/button/message events, filtering, search history, pause,
+/// bookmarks, expand, resize, scrollback cap, and persisted state round-trip.
+namespace bloodtrail.tuiapp
+
+/// A key-press event with no modifiers.
+fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+/// A viewer seeded with a fixed mix of JSON and plain-text lines.
+fn seeded() -> State {
+    let s = State.new("a.log")
+    app_update(mut s, Msg.Lines { lines: [
+        "{\"ts\":1794002700,\"level\":\"info\",\"message\":\"server started\",\"duration_ms\":12}",
+        "2026-11-06T22:05:01Z WARN slow query took 912 ms",
+        "{\"ts\":1794002702,\"level\":\"error\",\"message\":\"db down\",\"trace_id\":\"t-42\"}",
+        "plain ERROR line without json",
+    ] })
+    s
+}
+
+test "tui draw renders status rows filter bar and hints" {
+    let state = seeded()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("a.log")
+    assert app.contains("4 lines")
+    assert app.contains("4 shown")
+    assert app.contains("LIVE")
+    assert app.contains("slow query took 912 ms")
+    assert app.contains("db down")
+    assert app.contains("slow query took 912 ms")
+    assert app.contains("ALL")
+    assert app.contains("INFO+")
+    assert app.contains("WARN+")
+    assert app.contains("ERROR+")
+    assert app.contains("/:search")
+    let issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert issues.len() == 0
+}
+
+test "tui rows show level tags and timestamps" {
+    let state = seeded()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    let text = app.text()
+    assert text.contains("INFO")
+    assert text.contains("WARN")
+    assert text.contains("ERROR")
+    assert text.contains("22:05:00.000")
+    assert text.contains("22:05:01.000")
+}
+
+test "tui level filter message narrows visible rows" {
+    let state = seeded()
+    let act = app_update(mut state, Msg.SetLevel { min_rank: 4 })
+    assert act is .Redraw
+    assert state.visible.len() == 3
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    let text = app.text()
+    assert text.contains("db down")
+    assert text.contains("slow query")
+    assert !text.contains("server started")
+    assert app.contains("WARN+")
+}
+
+test "tui l key cycles level filters" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('l'))
+    assert state.min_rank == 3
+    assert state.visible.len() == 4
+    let _ = app_on_event(mut state, key('l'))
+    assert state.min_rank == 4
+    let _ = app_on_event(mut state, key('l'))
+    assert state.min_rank == 5
+    assert state.visible.len() == 2
+    let _ = app_on_event(mut state, key('l'))
+    assert state.min_rank == 0
+    assert state.visible.len() == 4
+}
+
+test "tui search types applies and narrows" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('/'))
+    assert state.search_active
+    let typed = "DB"
+    for c in typed.chars() {
+        let u: u32 = c
+        let _ = app_on_event(mut state, key(u))
+    }
+    assert tui.TextInputState.text(state.search) == "DB"
+    let act = app_on_event(mut state, key(terminal.KEY_ENTER))
+    assert act is .Redraw
+    assert !state.search_active
+    assert state.query == "DB"
+    assert state.visible.len() == 1
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("/DB")
+    assert app.contains("db down")
+    assert !app.contains("server started")
+}
+
+test "tui search escape closes without applying" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('/'))
+    let _ = app_on_event(mut state, key('x'))
+    let _ = app_on_event(mut state, key(terminal.KEY_ESCAPE))
+    assert !state.search_active
+    assert state.query == ""
+    assert state.visible.len() == 4
+}
+
+test "tui search history cycles with up and down" {
+    let state = seeded()
+    // submit two queries
+    let _ = app_on_event(mut state, key('/'))
+    let _ = app_on_event(mut state, key('a'))
+    let _ = app_on_event(mut state, key(terminal.KEY_ENTER))
+    let _ = app_on_event(mut state, key('/'))
+    let _ = app_on_event(mut state, key('b'))
+    let _ = app_on_event(mut state, key(terminal.KEY_ENTER))
+    assert state.history.len() == 2
+    let _ = app_on_event(mut state, key('/'))
+    let _ = app_on_event(mut state, key(terminal.KEY_UP))
+    assert tui.TextInputState.text(state.search) == "b"
+    let _ = app_on_event(mut state, key(terminal.KEY_UP))
+    assert tui.TextInputState.text(state.search) == "a"
+    let _ = app_on_event(mut state, key(terminal.KEY_DOWN))
+    assert tui.TextInputState.text(state.search) == "b"
+    let _ = app_on_event(mut state, key(terminal.KEY_DOWN))
+    assert tui.TextInputState.text(state.search) == ""
+}
+
+test "tui duplicate queries do not duplicate history" {
+    let state = seeded()
+    for _ in 0..2 {
+        let _ = app_on_event(mut state, key('/'))
+        let _ = app_on_event(mut state, key('z'))
+        let _ = app_on_event(mut state, key(terminal.KEY_ENTER))
+    }
+    assert state.history.len() == 1
+}
+
+test "tui pause holds lines and resume drains them" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('p'))
+    assert state.paused
+    let _ = app_update(mut state, Msg.Lines { lines: ["held one", "held two"] })
+    assert state.records.len() == 4
+    assert state.pending.len() == 2
+    assert state.lines_seen == 4
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("PAUSED (2 held)")
+    let _ = app_on_event(mut state, key('p'))
+    assert !state.paused
+    assert state.pending.len() == 0
+    assert state.records.len() == 6
+    assert state.visible.len() == 6
+    assert state.lines_seen == 6
+}
+
+test "tui done flag shows EOF in status" {
+    let state = seeded()
+    let _ = app_update(mut state, Msg.Done)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("EOF")
+}
+
+test "tui bookmark toggle panel and removal" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('k'))
+    let _ = app_on_event(mut state, key('k'))
+    let _ = app_on_event(mut state, key('b'))
+    assert state.bookmarks.len() == 1
+    let _ = app_on_event(mut state, key('B'))
+    assert state.bookmarks_open
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("bookmarks (1)")
+    assert app.contains("slow query took 912 ms")
+    let _ = app_on_event(mut state, key(terminal.KEY_ESCAPE))
+    assert !state.bookmarks_open
+    let _ = app_on_event(mut state, key('b'))
+    assert state.bookmarks.len() == 0
+}
+
+test "tui enter opens pretty json detail and esc closes" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('g'))
+    let act = app_on_event(mut state, key(terminal.KEY_ENTER))
+    assert act is .Redraw
+    assert state.detail is .Some(_)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("record")
+    let text = app.text()
+    assert text.contains("\"level\": \"info\"")
+    assert text.contains("Esc closes")
+    let _ = app_on_event(mut state, key(terminal.KEY_ESCAPE))
+    assert state.detail is .None
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert !app.contains("\"message\": \"server started\"")
+    assert !app.contains("level info")
+}
+
+test "tui detail on plain line shows raw text" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('G'))
+    let _ = app_on_event(mut state, key(terminal.KEY_ENTER))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("plain ERROR line without json")
+    assert app.contains("level error")
+}
+
+test "tui help overlay lists keybindings" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('?'))
+    assert state.help
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("keybindings")
+    assert app.contains("cycle level filter")
+    let _ = app_on_event(mut state, key(terminal.KEY_ESCAPE))
+    assert !state.help
+}
+
+test "tui theme toggle redraws without error" {
+    let state = seeded()
+    let _ = app_on_event(mut state, key('t'))
+    assert state.light
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("db down")
+    let _ = app_on_event(mut state, key('t'))
+    assert !state.light
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("db down")
+}
+
+test "tui cursor movement stops following and g g returns to top" {
+    let state = seeded()
+    assert state.cursor == 3
+    let _ = app_on_event(mut state, key('k'))
+    assert state.cursor == 2
+    assert !tui.VList.is_following_tail(state.list)
+    let _ = app_on_event(mut state, key('j'))
+    assert state.cursor == 3
+    let _ = app_on_event(mut state, key('g'))
+    assert state.cursor == 0
+    let _ = app_on_event(mut state, key('G'))
+    assert state.cursor == 3
+    assert tui.VList.is_following_tail(state.list)
+}
+
+test "tui resize updates viewport height" {
+    let state = seeded()
+    let ev = terminal.Event.Resize { cols: 80, rows: 40, width: 0, height: 0, inband: false }
+    let _ = app_on_event(mut state, ev)
+    assert state.viewport_h == 36
+}
+
+test "tui wheel scrolls and stops following" {
+    let state = seeded()
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 0, row: 0, mods: 0 }
+    let _ = app_on_event(mut state, up)
+    assert !tui.VList.is_following_tail(state.list)
+    let down = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 0, row: 0, mods: 0 }
+    let _ = app_on_event(mut state, down)
+    let _ = app_on_event(mut state, down)
+    assert tui.VList.is_following_tail(state.list)
+}
+
+test "tui clicking a level button emits a set level message" {
+    let state = seeded()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    // The levels row sits under the status and search rows; click inside it.
+    let hit = tui.TestApp.click(mut app, 2, 2)
+    let .Some(ix) = hit else { assert false }
+    let ixu: u64 = ix.to_u64()
+    let msg = app.rt.view.msgs.get_cloned(ixu) ?? Msg.Done
+    let .SetLevel { min_rank } = msg else { assert false }
+    let _ = app_update(mut state, Msg.SetLevel { min_rank })
+    assert state.min_rank == min_rank
+}
+
+test "tui follow tail keeps cursor on newest row" {
+    let state = seeded()
+    let _ = app_update(mut state, Msg.Lines { lines: ["{\"level\":\"warn\",\"message\":\"newest\"}"] })
+    assert state.cursor == state.visible.len() - 1
+    assert tui.VList.is_following_tail(state.list)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("newest")
+}
+
+test "tui virtualized list renders only the viewport window" {
+    let state = State.new("big.log")
+    let lines: Vec<str> = []
+    for i in 0..200 {
+        lines.push("line $i")
+    }
+    let _ = app_update(mut state, Msg.Lines { lines })
+    assert state.records.len() == 200
+    let app = tui.TestApp.new<Msg>(40, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    // Bottom of the list is visible while tail-following.
+    assert app.contains("line 199")
+    assert !app.contains("line 5")
+}
+
+test "tui scrollback cap drops the front half" {
+    let state = State.new("cap.log")
+    let lines: Vec<str> = []
+    for i in 0..(MAX_ROWS + 10) {
+        lines.push("c$i")
+    }
+    let _ = app_update(mut state, Msg.Lines { lines })
+    assert state.records.len() <= MAX_ROWS
+    assert state.visible.len() == state.records.len()
+    let want = "c${MAX_ROWS + 9}"
+    let got_last = state.records.get_cloned(state.records.len() - 1) ?? ""
+    assert got_last == want
+}
+
+test "tui persisted state round trips through the data dir" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        let state = State.new("a.log")
+        state.history.push("alpha")
+        state.history.push("beta")
+        state.bookmarks.push("{\"level\":\"error\",\"message\":\"db down\"}")
+        save_persisted(state)?
+        let fresh = State.new("b.log")
+        load_persisted(mut fresh)
+        assert fresh.history.len() == 2
+        let first = fresh.history.get_cloned(0) ?? ""
+        assert first == "alpha"
+        assert fresh.bookmarks.len() == 1
+        let bm = "{\"level\":\"error\",\"message\":\"db down\"}"
+        assert fresh.bookmark_set.contains(bm)
+    }
+}
+
+test "tui missing state file loads nothing" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        let fresh = State.new("b.log")
+        load_persisted(mut fresh)
+        assert fresh.history.len() == 0
+        assert fresh.bookmarks.len() == 0
+    }
+}
+
+test "tui empty viewer renders waiting state" {
+    let state = State.new("empty.log")
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = app.draw() { mut v => app_draw(mut state, mut v) }
+    assert app.contains("waiting for records")
+    assert app.contains("0 lines")
+}
+
+test "tui q quits" {
+    let state = seeded()
+    let act = app_on_event(mut state, key('q'))
+    assert act is .Quit
+}
+
+test "tui page keys move the cursor by a viewport" {
+    let state = State.new("p.log")
+    let lines: Vec<str> = []
+    for i in 0..60 {
+        lines.push("p$i")
+    }
+    let _ = app_update(mut state, Msg.Lines { lines })
+    let _ = app_on_event(mut state, key('g'))
+    assert state.cursor == 0
+    let _ = app_on_event(mut state, key(terminal.KEY_PAGE_DOWN))
+    assert state.cursor == 20
+    let _ = app_on_event(mut state, key(terminal.KEY_PAGE_UP))
+    assert state.cursor == 0
+}

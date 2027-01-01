@@ -1,0 +1,53 @@
+/// Tests for `bloodtrail.group`.
+namespace bloodtrail.group
+
+test "normalize digits and numbers" {
+    assert normalize("user 42 logged in") == "user # logged in"
+    assert normalize("took 1234 ms and 56ms") == "took # ms and #ms"
+}
+
+test "normalize hex and uuid" {
+    assert normalize("hash 0xdeadBEEF done") == "hash 0x... done"
+    assert normalize("id 123e4567-e89b-12d3-a456-426614174000 ok") == "id uuid ok"
+    assert normalize("sess 123e4567-e89b-12d3-a456-426614174000") == "sess uuid"
+    assert normalize("word cafe stays") == "word cafe stays"
+}
+
+test "normalize quoted strings" {
+    assert normalize("failed to open \"/etc/config.yaml\"") == "failed to open \"...\""
+    assert normalize("user 'bob' failed") == "user \"...\" failed"
+    assert normalize("escaped \"q\" end") == "escaped \"...\" end"
+}
+
+test "normalize collapses whitespace" {
+    assert normalize("a   b    c") == "a b c"
+    assert normalize("  spaced  ") == "spaced"
+}
+
+test "grouper counts and time bounds" {
+    let g = Grouper.new()
+    Grouper.add(mut g, "timeout after 30s", .Some(100))
+    Grouper.add(mut g, "timeout after 45s", .Some(300))
+    Grouper.add(mut g, "timeout after 2s", .Some(200))
+    Grouper.add(mut g, "disk full on /dev/sda1", .None)
+    let top = Grouper.top(g, 10)
+    assert top.len() == 2
+    assert top[0].key == "timeout after #s"
+    assert top[0].count == 3
+    assert top[0].first_ns == .Some(100)
+    assert top[0].last_ns == .Some(300)
+    assert top[1].count == 1
+}
+
+test "grouper top caps and sorts" {
+    let g = Grouper.new()
+    for i in 0..5 {
+        Grouper.add(mut g, "err type $i", .None)
+    }
+    Grouper.add(mut g, "common error", .None)
+    Grouper.add(mut g, "common error 2", .None)
+    let top = Grouper.top(g, 1)
+    assert top.len() == 1
+    assert top[0].key == "err type #"
+    assert top[0].count == 5
+}

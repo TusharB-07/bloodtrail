@@ -1,0 +1,208 @@
+/// Tests for `bloodtrail.record`: JSON/plain parsing, levels, timestamps, lossy UTF-8.
+namespace bloodtrail.record
+
+test "json line extracts level message and rfc3339 ts" {
+    let p = parse_line("{\"level\":\"error\",\"message\":\"db down\",\"timestamp\":\"2026-11-06T22:05:00Z\"}")
+    assert p.record.is_json
+    assert p.record.level is .Error
+    assert p.record.message == "db down"
+    let ns = p.record.ts_ns ?? -1
+    assert std.time.format_rfc3339(std.time.Timestamp { ns }) == "2026-11-06T22:05:00Z"
+    assert p.fields is .Some(_)
+}
+
+test "json severity number and epoch ms" {
+    let p = parse_line("{\"severity\":3,\"msg\":\"oops\",\"time\":1794002700123}")
+    assert p.record.level is .Error
+    assert p.record.message == "oops"
+    assert p.record.ts_ns is .Some(1794002700123000000)
+}
+
+test "json syslog low numbers map to fatal" {
+    assert level_from_number(0) == .Some(.Fatal)
+    assert level_from_number(3) == .Some(.Error)
+    assert level_from_number(4) == .Some(.Warn)
+    assert level_from_number(7) == .Some(.Debug)
+}
+
+test "json python logging numbers map by tens" {
+    assert level_from_number(10) == .Some(.Debug)
+    assert level_from_number(20) == .Some(.Info)
+    assert level_from_number(30) == .Some(.Warn)
+    assert level_from_number(40) == .Some(.Error)
+    assert level_from_number(50) == .Some(.Fatal)
+}
+
+test "json alternate key spellings" {
+    let p = parse_line("{\"lvl\":\"WARN\",\"event\":\"slow query\",\"ts\":\"2026-11-06 22:05:00\"}")
+    assert p.record.level is .Warn
+    assert p.record.message == "slow query"
+    let ns = p.record.ts_ns ?? -1
+    assert std.time.format_rfc3339(std.time.Timestamp { ns }) == "2026-11-06T22:05:00Z"
+}
+
+test "json numeric level field wins only when string parse fails" {
+    let p = parse_line("{\"level\":40,\"message\":\"boom\"}")
+    assert p.record.level is .Error
+}
+
+test "json nested object stays out of message" {
+    let p = parse_line("{\"level\":\"info\",\"msg\":\"req\",\"req\":{\"path\":\"/a\",\"dur_ms\":12}}")
+    assert p.record.message == "req"
+    assert p.record.is_json
+}
+
+test "json without message key falls back to empty message" {
+    let p = parse_line("{\"level\":\"info\",\"event_id\":7}")
+    assert p.record.message == ""
+    assert display_message(p.record) == p.record.line
+}
+
+test "plain line infers level from words" {
+    assert infer_text_level("2026-11-06T22:05:00Z ERROR connection refused") is .Error
+    assert infer_text_level("2026-11-06T22:05:00Z WARN low disk") is .Warn
+    assert infer_text_level("2026-11-06T22:05:00Z INFO started") is .Info
+    assert infer_text_level("2026-11-06T22:05:00Z DEBUG x=1") is .Debug
+    assert infer_text_level("2026-11-06T22:05:00Z TRACE enter") is .Trace
+    assert infer_text_level("panic: runtime error") is .Fatal
+    assert infer_text_level("FATAL: unrecoverable") is .Fatal
+    assert infer_text_level("level=warning disk at 90%") is .Warn
+    assert infer_text_level("level=error something") is .Error
+    assert infer_text_level("plain line with no marker") is .Unknown
+}
+
+test "level words respect boundaries" {
+    // `err` inside `terror` or `errors` in an identifier must not match as a word.
+    assert infer_text_level("the terror was informational") is .Unknown
+    assert infer_text_level("errorLogger started fine") is .Unknown
+    assert infer_text_level("inerratic noise") is .Unknown
+}
+
+test "plain leading rfc3339 timestamp" {
+    let p = parse_line("2026-11-06T22:05:00.125Z INFO hello")
+    let ns = p.record.ts_ns ?? -1
+    assert ns == 1794002700125000000
+    assert p.record.level is .Info
+}
+
+test "plain bracketed naive datetime" {
+    let p = parse_line("[2026-11-06 22:05:00] starting up")
+    assert p.record.ts_ns is .Some(1794002700000000000)
+}
+
+test "plain datetime with offset" {
+    let p = parse_line("2026-11-06T22:05:00+01:00 INFO hello")
+    assert p.record.ts_ns is .Some(1793999100000000000)
+}
+
+test "plain leading epoch seconds" {
+    let p = parse_line("1794002700 worker heartbeat")
+    assert p.record.ts_ns is .Some(1794002700000000000)
+}
+
+test "plain leading epoch millis" {
+    let p = parse_line("1794002700123 worker heartbeat")
+    assert p.record.ts_ns is .Some(1794002700123000000)
+}
+
+test "short leading numbers are not epochs" {
+    let p = parse_line("1234 items processed")
+    assert p.record.ts_ns is .None
+    let q = parse_line("12345678901 id too long for seconds")
+    assert q.record.ts_ns is .None
+}
+
+test "parse_timestamp variants" {
+    assert parse_timestamp("2026-11-06T22:05:00Z") is .Some(1794002700000000000)
+    assert parse_timestamp("2026-11-06T22:05:00.5Z") is .Some(1794002700500000000)
+    assert parse_timestamp("2026-11-06 22:05:00") is .Some(1794002700000000000)
+    assert parse_timestamp("2026-11-06 22:05:00.125") is .Some(1794002700125000000)
+    assert parse_timestamp("1794002700") is .Some(1794002700000000000)
+    assert parse_timestamp("1794002700123") is .Some(1794002700123000000)
+    assert parse_timestamp("1794002700123456") is .Some(1794002700123456000)
+    assert parse_timestamp("1794002700123456789") is .Some(1794002700123456789)
+    assert parse_timestamp("not a time") is .None
+    assert parse_timestamp("") is .None
+    assert parse_timestamp("99999999999999999999999") is .None
+    assert parse_timestamp("-5") is .None
+}
+
+test "epoch_from_number sanity bounds" {
+    assert epoch_from_number(500.0) is .None
+    assert epoch_from_number(1.1e17) is .None
+    assert epoch_from_number(1794002700.0) is .Some(1794002700000000000)
+    assert epoch_from_number(1794002700123.0) is .Some(1794002700123000000)
+}
+
+test "json field contains finds nested values" {
+    let p = parse_line("{\"trace_id\":\"abc123\",\"nested\":{\"span\":\"abc123-sp1\"}}")
+    let f = (p.fields ?? std.json.Value.Null)
+    assert json_field_contains(f, "abc123")
+    assert json_field_contains(f, "sp1")
+    assert !json_field_contains(f, "nope")
+    assert json_field_contains(f, "trace_id") is false
+}
+
+test "invalid utf8 becomes replacement chars" {
+    let good = lossy_utf8([104, 105])
+    assert good == "hi"
+    let bad = lossy_utf8([104, 105, 0xff, 33])
+    assert bad == "hi\u{FFFD}!"
+    let ugly = lossy_utf8([0xff, 0xfe, 0xfd])
+    assert ugly == "\u{FFFD}\u{FFFD}\u{FFFD}"
+}
+
+test "unicode json line parses" {
+    let p = parse_line("{\"level\":\"info\",\"message\":\"日志 — açıl «quote»\",\"ts\":1794002700}")
+    assert p.record.message == "日志 — açıl «quote»"
+    assert p.record.ts_ns is .Some(1794002700000000000)
+}
+
+test "truncated json falls back to plain" {
+    let p = parse_line("{\"level\": \"error\", unparsed...")
+    assert !p.record.is_json
+    assert p.record.level is .Error
+}
+
+test "json array line is not treated as json object" {
+    let p = parse_line("[1, 2, 3] some array line")
+    assert !p.record.is_json
+}
+
+test "source is attached" {
+    let p = parse_line_from("hello", "app.log")
+    assert p.record.source == "app.log"
+}
+
+test "level names round trip" {
+    let levels: Vec<Level> = [Level.Trace, Level.Debug, Level.Info, Level.Warn, Level.Error, Level.Fatal, Level.Unknown]
+    for l in levels {
+        let name = level_name(l)
+        if l is .Unknown {
+            assert level_from_name(name) is .None
+        } else {
+            assert level_from_name(name) == .Some(l)
+        }
+    }
+}
+
+test "level rank ordering" {
+    assert level_rank(.Unknown) < level_rank(.Trace)
+    assert level_rank(.Trace) < level_rank(.Debug)
+    assert level_rank(.Debug) < level_rank(.Info)
+    assert level_rank(.Info) < level_rank(.Warn)
+    assert level_rank(.Warn) < level_rank(.Error)
+    assert level_rank(.Error) < level_rank(.Fatal)
+}
+
+
+test "huge line parses without choking" {
+    let big = "{\"level\":\"info\",\"message\":\""
+    for _ in 0..2000 {
+        big.push("0123456789abcdef")
+    }
+    big.push("\"}")
+    let p = parse_line(big)
+    assert p.record.is_json
+    assert p.record.message.len() == 32000
+}

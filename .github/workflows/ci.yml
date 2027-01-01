@@ -1,0 +1,33 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Lock dependencies
+        run: blood pkg lock
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Test
+        run: blood test
+      - name: Build release
+        run: blood build --release
+      - name: Smoke test
+        run: |
+          python3 benchmarks/scripts/gen_logs.py /tmp/smoke.log $((5*1024*1024))
+          ./bloodtrail /tmp/smoke.log --level error --json | head -3
+          ./bloodtrail /tmp/smoke.log --stats | head -5
+          ./bloodtrail /tmp/smoke.log --group-errors | head -5

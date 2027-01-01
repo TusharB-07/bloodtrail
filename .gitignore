@@ -1,0 +1,6 @@
+.blood/
+bloodtrail
+*.o
+__debug*
+/tmp/
+bt-*.log

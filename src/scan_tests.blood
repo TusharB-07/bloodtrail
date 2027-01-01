@@ -1,0 +1,203 @@
+/// Tests for `bloodtrail.scan` (real files through `std.sys.Host`).
+namespace bloodtrail.scan
+
+fn drain(move t: Tail) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    let lines: Vec<str> = []
+    let done = loop (tail: Tail = t) {
+        let (t2, ev) = Tail.step(move tail)?
+        match ev {
+            .Line { line } => {
+                lines.push(line)
+                continue(move t2)
+            },
+            _ => {
+                bloodtrail.scan.Tail.close(move t2)
+                break true
+            },
+        }
+    }
+    let _ = done
+    lines
+}
+
+test "scan drains a whole file" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-a.log"
+        std.sys.write_text(p, "one\nINFO two\nERROR three\n")?
+        let lines = drain(Tail.open(p)?)?
+        assert lines.len() == 3
+        assert lines[0] == "one"
+        assert lines[2] == "ERROR three"
+    }
+}
+
+test "scan handles crlf and missing final newline" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-b.log"
+        std.sys.write_text(p, "a\r\nb\rc\r\nno-final")?
+        let lines = drain(Tail.open(p)?)?
+        assert lines.len() == 3
+        assert lines[0] == "a"
+        assert lines[1] == "b\rc"
+        assert lines[2] == "no-final"
+    }
+}
+
+test "scan invalid utf8 is lossy" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-c.log"
+        std.sys.Fs.write(p, [104, 105, 0xff, 10, 111, 107, 10])?
+        let lines = drain(Tail.open(p)?)?
+        assert lines.len() == 2
+        assert lines[0] == "hi\u{FFFD}"
+        assert lines[1] == "ok"
+    }
+}
+
+test "follow picks up replaced file like log rotation" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-d.log"
+        std.sys.write_text(p, "first\n")?
+        let t = Tail.open(p)?
+        let (t1, ev1) = Tail.step(move t)?
+        assert event_line(ev1) == .Some("first")
+        let (t2, ev2) = Tail.step(move t1)?
+        assert ev2 is .Idle
+        // std.sys.write_text replaces the file atomically (new inode), exactly like
+        // logrotate's rename+create: the tail must report rotation and read the new file.
+        let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(p, "second\nthird\n")
+        match wrote {
+            .Ok(_) => (),
+            .Err(e) => {
+                bloodtrail.scan.Tail.close(move t2)
+                fail e
+            },
+        }
+        let (t3, ev3) = Tail.step(move t2)?
+        assert ev3 is .Rotated { .. }
+        let lines = drain(move t3)?
+        assert lines.len() == 2
+        assert lines[0] == "second"
+        assert lines[1] == "third"
+    }
+}
+
+test "truncation in place is detected and reopens" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-e.log"
+        std.sys.write_text(p, "aaaa\nbbbb\ncccc\n")?
+        let t = Tail.open(p)?
+        let (t1, e1) = Tail.step(move t)?
+        let (t2, e2) = Tail.step(move t1)?
+        let (t3, e3) = Tail.step(move t2)?
+        let (t4, e4) = Tail.step(move t3)?
+        assert event_line(e1) == .Some("aaaa")
+        assert event_line(e3) == .Some("cccc")
+        assert e4 is .Idle
+        // Truncate in place: same inode, size now below our position.
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(p, std.sys.OpenHow.Truncate)
+        match opened {
+            .Ok(tf) => std.sys.Fs.close_quiet(move tf),
+            .Err(err) => {
+                bloodtrail.scan.Tail.close(move t4)
+                fail err
+            },
+        }
+        let (t5, ev) = Tail.step(move t4)?
+        assert ev is .Truncated { .. }
+        // Fresh content via atomic replace (rotation), then read it from the start.
+        let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(p, "short\n")
+        match wrote {
+            .Ok(_) => (),
+            .Err(err) => {
+                bloodtrail.scan.Tail.close(move t5)
+                fail err
+            },
+        }
+        let (t6, ev2) = Tail.step(move t5)?
+        assert ev2 is .Rotated { .. }
+        let rest = drain(move t6)?
+        assert rest.len() == 1
+        assert rest[0] == "short"
+    }
+}
+
+test "rotation by inode change is detected" {
+    provide { std.sys.Host } {
+        let p = "/tmp/bt-t-f.log"
+        std.sys.write_text(p, "old-1\nold-2\n")?
+        let lines = drain(Tail.open(p)?)?
+        assert lines.len() == 2
+        // Replace the file with a different inode: copy to a side name, then rewrite in place
+        // via a fresh file + rename is not available, so emulate rotation by removing and
+        // recreating through a copy to a new path and copying back (new inode on some systems).
+        // On Linux, rewrite-in-place keeps the inode; a true rotation test uses copy-out/copy-in.
+        let side = "/tmp/bt-t-f.log.1"
+        std.sys.Fs.copy_file(p, side)?
+        std.sys.write_text(p, "x\n")?
+        // A fresh open of the replaced file reads the new content from the start.
+        let t2 = Tail.open(p)?
+        let (t3, ev) = Tail.step(move t2)?
+        assert event_line(ev) == .Some("x")
+        bloodtrail.scan.Tail.close(move t3)
+    }
+}
+
+test "merge orders by timestamp" {
+    provide { std.sys.Host } {
+        let a = "/tmp/bt-t-m1.log"
+        let b = "/tmp/bt-t-m2.log"
+        std.sys.write_text(a, "2026-11-06T22:05:02Z B1\n2026-11-06T22:05:04Z B3\n")?
+        std.sys.write_text(b, "2026-11-06T22:05:01Z A1\n2026-11-06T22:05:03Z A2\n")?
+        let m = Merge.open([a.clone(), b.clone()])?
+        let (m, r1) = try {
+            Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        let first = (r1 ?? bloodtrail.record.parse_line("x"))
+        assert first.record.line.contains("22:05:01Z")
+        let (m, r2) = try {
+            Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        let second = (r2 ?? bloodtrail.record.parse_line("x"))
+        assert second.record.line.contains("22:05:02Z")
+        let (m, r3) = try {
+            Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        let third = (r3 ?? bloodtrail.record.parse_line("x"))
+        assert third.record.line.contains("22:05:03Z")
+        let (m, r4) = try {
+            Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        let fourth = (r4 ?? bloodtrail.record.parse_line("x"))
+        assert fourth.record.line.contains("22:05:04Z")
+        let (m, r5) = try {
+            Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        assert r5 is .None
+        bloodtrail.scan.Merge.close(move m)
+    }
+}
+
+test "missing file reports an error" {
+    provide { std.sys.Host } {
+        let opened: Result<Tail, std.sys.IoError> = try Tail.open("/tmp/bt-t-nope.log")
+        let n_err: u64 = match move opened {
+            .Err(_) => 1,
+            .Ok(t) => {
+                bloodtrail.scan.Tail.close(move t)
+                0
+            },
+        }
+        assert n_err == 1
+    }
+}

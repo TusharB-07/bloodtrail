@@ -1,0 +1,666 @@
+/// BloodTrail: an extremely fast native log explorer — tail, filter, search, group and
+/// export logs from files or stdin with bounded memory.
+namespace bloodtrail
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, help: "Log files to read (default: stdin)")
+    files: Vec<str>,
+    @cli.Command(short: "f", help: "Follow files as they grow, like tail -f", default: "false")
+    follow: bool,
+    @cli.Command(short: "n", help: "With -f, show the last N lines first", value_name: "N", default: "0")
+    tail: u64,
+    @cli.Command(short: "e", help: "Regex the raw line must match", value_name: "PATTERN")
+    pattern: Option<str>,
+    @cli.Command(short: "s", help: "Case-insensitive fixed-string search", value_name: "TEXT")
+    search: Option<str>,
+    @cli.Command(help: "Only these levels, comma separated (trace,debug,info,warn,error,fatal)", value_name: "LEVELS")
+    level: Option<str>,
+    @cli.Command(help: "Minimum severity to show", value_name: "LEVEL")
+    min_level: Option<str>,
+    @cli.Command(help: "Window start: absolute timestamp or relative (10m, 2h, 7d)", value_name: "TIME")
+    since: Option<str>,
+    @cli.Command(help: "Window end: absolute timestamp or relative", value_name: "TIME")
+    until: Option<str>,
+    @cli.Command(help: "Trace/request ID to follow across fields", value_name: "ID")
+    trace: Option<str>,
+    @cli.Command(help: "Newline-delimited JSON output of what matched", default: "false")
+    json: bool,
+    @cli.Command(help: "Agent mode: JSON records plus matched-filter notes", default: "false")
+    json_lines: bool,
+    @cli.Command(help: "Export matched records as FORMAT (csv)", value_name: "FORMAT")
+    export: Option<str>,
+    @cli.Command(help: "Merge files chronologically by timestamp", default: "false")
+    merge: bool,
+    @cli.Command(help: "Group repeated errors by normalized message", default: "false")
+    group_errors: bool,
+    @cli.Command(help: "Show statistics (lines/s, levels, error timeline, slow requests)", default: "false")
+    stats: bool,
+    @cli.Command(help: "Slow-request threshold in ms for --stats", value_name: "MS", default: "1000")
+    slow_ms: u64,
+    @cli.Command(help: "Top N groups for --group-errors/--stats", value_name: "N", default: "10")
+    top: u64,
+    @cli.Command(help: "Color: always, never, or auto (default)")
+    color: Option<str>,
+    @cli.Command(help: "Keep lines with no timestamp inside --since/--until windows", default: "false")
+    keep_unstamped: bool,
+    @cli.Command(short: "i", help: "Interactive terminal UI (requires a TTY)", default: "false")
+    interactive: bool,
+    @cli.Command(help: "Never start the interactive UI", default: "false")
+    no_interactive: bool,
+    @cli.Command(help: "Interactive UI theme: dark or light", value_name: "THEME")
+    theme: Option<str>,
+}
+
+/// Output format selected by flags.
+@derive(std.Copy)
+pub enum Out {
+    Pretty
+    Json
+    Agent
+    Csv
+}
+
+/// Duration in ms from a JSON record's duration/latency fields, when present.
+pub fn duration_ms_of(p: view bloodtrail.record.Parsed) -> Option<f64> {
+    let fields = p.fields
+    let .Some(f) = fields else { return .None }
+    if f is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = std.text.ascii_lower_str(keys[i])
+            if k == "duration" || k == "dur" || k == "elapsed" || k == "latency" || k.contains("ms") || k.contains("millis") {
+                let v = values[i]
+                if v.as_f64() is .Some(n) {
+                    let ms = if k.contains("sec") { n * 1000.0 } else { n }
+                    return .Some(ms)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// One histogram row: `label |#####  count`.
+pub fn bar(label: str, count: u64, max: u64, width: u64) -> str {
+    let filled = if max == 0 { 0 } else { count * width / max }
+    let out = "  "
+    out.push(label)
+    out.push(" |")
+    for _ in 0..filled {
+        out.push("#")
+    }
+    out.push(" $count\n")
+    out
+}
+
+/// Everything `--stats` and `--group-errors` accumulate while scanning.
+pub struct Stats {
+    pub lines_seen: u64
+    pub lines_matched: u64
+    pub bytes_seen: u64
+    pub levels: Map<bloodtrail.record.Level, u64>
+    pub err_buckets: Map<u64, u64>
+    pub first_ns: Option<i64>
+    pub last_ns: Option<i64>
+    pub slow_count: u64
+    pub slowest_ms: f64
+    pub slowest_line: str
+}
+
+/// A fresh, zeroed stats block.
+pub fn Stats.new() -> Stats {
+    Stats {
+        lines_seen: 0,
+        lines_matched: 0,
+        bytes_seen: 0,
+        levels: Map.new<bloodtrail.record.Level, u64>(),
+        err_buckets: Map.new<u64, u64>(),
+        first_ns: .None,
+        last_ns: .None,
+        slow_count: 0,
+        slowest_ms: 0.0,
+        slowest_line: "",
+    }
+}
+
+/// Fold one matched record into the stats.
+pub fn Stats.add(mut s: Stats, p: view bloodtrail.record.Parsed, slow_ms: u64) {
+    let r = p.record
+    s.lines_matched += 1
+    let n = s.levels.lookup(r.level) ?? 0
+    s.levels.insert(r.level, n + 1)
+    if r.ts_ns is .Some(t) {
+        let cur_first = s.first_ns
+        s.first_ns = .Some(match cur_first { .Some(x) => std.num.min(x, t), .None => t })
+        let cur_last = s.last_ns
+        s.last_ns = .Some(match cur_last { .Some(x) => std.num.max(x, t), .None => t })
+        if r.level is .Error | .Fatal {
+            let bucket = (t / 60_000_000_000).to_u64()
+            let c = s.err_buckets.lookup(bucket) ?? 0
+            s.err_buckets.insert(bucket, c + 1)
+        }
+    }
+    if duration_ms_of(p) is .Some(ms) {
+        if ms >= slow_ms.to_f64() {
+            s.slow_count += 1
+            if ms > s.slowest_ms {
+                s.slowest_ms = ms
+                s.slowest_line = r.line.clone()
+            }
+        }
+    }
+}
+
+/// Render the `--stats` report.
+pub fn Stats.report(s: view Stats, elapsed_ns: u64) -> str {
+    let out = ""
+    let secs: f64 = elapsed_ns.to_f64() / 1e9
+    out.push("lines          ${s.lines_matched}\n")
+    if secs > 0.0 {
+        out.push("throughput     ${s.lines_matched.to_f64() / secs} lines/s\n")
+        out.push("bandwidth      ${s.bytes_seen.to_f64() / secs / 1e6} MB/s\n")
+    }
+    out.push("levels\n")
+    let labels: Vec<bloodtrail.record.Level> = [bloodtrail.record.Level.Trace, bloodtrail.record.Level.Debug, bloodtrail.record.Level.Info, bloodtrail.record.Level.Warn, bloodtrail.record.Level.Error, bloodtrail.record.Level.Fatal, bloodtrail.record.Level.Unknown]
+    let max_level = loop (i: u64 = 0, m: u64 = 0) {
+        if i >= labels.len() {
+            break m
+        }
+        let c = s.levels.lookup(labels[i]) ?? 0
+        continue(i + 1, std.num.max(m, c))
+    }
+    for l in labels {
+        let c = s.levels.lookup(l) ?? 0
+        if c > 0 {
+            out.push(bar(bloodtrail.record.level_name(l), c, max_level, 40))
+        }
+    }
+    if s.err_buckets.len() > 0 {
+        out.push("errors per minute\n")
+        let max_b = loop (k: u64 = 0, m: u64 = 0) {
+            if k >= s.err_buckets.len() {
+                break m
+            }
+            m
+        }
+        let keys: Vec<u64> = []
+        s.err_buckets.for_each { k, _ => keys.push(k) }
+        keys.sort()
+        let max_bucket: u64 = 0
+        s.err_buckets.for_each { _, c =>
+            max_bucket = std.num.max(max_bucket, c)
+        }
+        for k in keys {
+            let c = s.err_buckets.lookup(k) ?? 0
+            let start = std.time.format_rfc3339(std.time.Timestamp { ns: k.to_i64() * 60_000_000_000 })
+            out.push(bar(start[0..19], c, max_bucket, 40))
+        }
+        let _ = max_b
+    }
+    if s.slow_count > 0 {
+        out.push("slow requests   ${s.slow_count} (slowest ${s.slowest_ms} ms)\n")
+        if s.slowest_line.len() > 0 {
+            let sample = s.slowest_line
+            let end = std.num.min(sample.len(), 120)
+            out.push("slowest line    ${sample[0..end]}\n")
+        }
+    }
+    out
+}
+
+/// Everything the per-record sink needs; passed explicitly (stored closures cannot capture).
+@derive(std.Copy)
+pub struct Sink {
+    pub cli: view Cli
+    pub f: view bloodtrail.filter.Filters
+    pub out_mode: Out
+    pub color: bool
+}
+
+/// Filter, then render or fold, one parsed record.
+pub fn process(p: view bloodtrail.record.Parsed, snk: view Sink, mut w: std.io.StdoutWriter, mut stats: Stats, mut g: bloodtrail.group.Grouper) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if snk.cli.stats {
+        Stats.add(mut stats, p, snk.cli.slow_ms)
+    } else if snk.cli.group_errors {
+        if p.record.level is .Error | .Fatal {
+            bloodtrail.group.Grouper.add(mut g, (bloodtrail.record.display_message(p.record)).to_owned(), p.record.ts_ns)
+        }
+    } else {
+        match snk.out_mode {
+            .Pretty => std.io.StdoutWriter.write_str(mut w, bloodtrail.render.pretty(p, snk.color))?,
+            .Json => std.io.StdoutWriter.write_str(mut w, bloodtrail.render.json_record(p))?,
+            .Agent => std.io.StdoutWriter.write_str(mut w, bloodtrail.render.agent_record(p, snk.f))?,
+            .Csv => std.io.StdoutWriter.write_str(mut w, bloodtrail.render.csv_record(p))?,
+        }
+    }
+}
+
+/// Run the whole tool. `now_ns` and `color_on` are injected so tests can pin them.
+pub fn run(cli: Cli, now_ns: i64, color_on: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.io.TooLong } {
+    let f = bloodtrail.filter.Filters.any()
+    f.keep_unstamped = cli.keep_unstamped
+    if cli.pattern is .Some(pat) {
+        let compiled: Option<regex.Matcher> = try {
+            .Some(bloodtrail.filter.compile_regex(pat, false)?)
+        } catch {
+            regex.Refused { .. } => .None,
+        }
+        let .Some(m) = compiled else {
+            std.sys.Stdio.eprintln("bloodtrail: invalid regex: $pat")
+            return 2
+        }
+        f.regex = .Some(move m)
+    }
+    if cli.search is .Some(text) {
+        f.needle = text.clone()
+    }
+    if cli.level is .Some(spec) {
+        let parsed = bloodtrail.filter.parse_levels(spec)
+        let set = match parsed {
+            .Ok(s) => s,
+            .Err(name) => {
+                std.sys.Stdio.eprintln("bloodtrail: unknown level '$name' in --level (trace,debug,info,warn,error,fatal)")
+                return 2
+            },
+        }
+        f.levels = move set
+    }
+    if cli.min_level is .Some(name) {
+        let lv = bloodtrail.record.level_from_name(name)
+        let .Some(ml) = lv else {
+            std.sys.Stdio.eprintln("bloodtrail: unknown level '$name' in --min-level")
+            return 2
+        }
+        f.min_level = .Some(ml)
+    }
+    if cli.since is .Some(t) {
+        let v = bloodtrail.filter.parse_since(t, now_ns)
+        let .Some(since) = v else {
+            std.sys.Stdio.eprintln("bloodtrail: cannot parse --since '$t' (try 10m, 2h, 7d or an RFC 3339 timestamp)")
+            return 2
+        }
+        f.since_ns = .Some(since)
+    }
+    if cli.until is .Some(t) {
+        let v = bloodtrail.filter.parse_until(t, now_ns)
+        let .Some(until) = v else {
+            std.sys.Stdio.eprintln("bloodtrail: cannot parse --until '$t'")
+            return 2
+        }
+        f.until_ns = .Some(until)
+    }
+    if cli.trace is .Some(id) {
+        f.trace_id = id.clone()
+    }
+    let out_mode = if cli.json_lines {
+        Out.Agent
+    } else if cli.json {
+        Out.Json
+    } else if cli.export is .Some(fmt) {
+        if fmt != "csv" {
+            std.sys.Stdio.eprintln("bloodtrail: unsupported --export format '$fmt' (only csv)")
+            return 2
+        }
+        Out.Csv
+    } else {
+        Out.Pretty
+    }
+    if (cli.stats || cli.group_errors) && cli.follow {
+        std.sys.Stdio.eprintln("bloodtrail: --stats/--group-errors scan whole files; they cannot follow")
+        return 2
+    }
+    let color = color_on && (out_mode is .Pretty)
+    let w = std.io.StdoutWriter.with_capacity(65536)
+    if out_mode is .Csv {
+        std.io.StdoutWriter.write_str(mut w, "timestamp,level,source,message,raw\n")?
+    }
+    let snk = Sink { cli, f, out_mode, color }
+    let stats = Stats.new()
+    let grouper = bloodtrail.group.Grouper.new()
+    let timer = std.time.Timer.start()
+    let exit_code: u8 = 0
+    if cli.files.is_empty() {
+        scan_stdin(snk, f, mut stats, mut grouper, mut w)?
+    } else if cli.merge && !cli.follow {
+        scan_merged(snk, f, mut stats, mut grouper, mut w)?
+    } else if cli.follow {
+        follow_files(snk, f, mut stats, mut grouper, mut w)?
+    } else {
+        for path in cli.files {
+            let opened: Option<bloodtrail.scan.Tail> = try {
+                .Some(bloodtrail.scan.Tail.open(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move opened {
+                .Some(t) => {
+                    scan_file_finite(move t, snk, f, mut stats, mut grouper, mut w)?
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bloodtrail: cannot open $path")
+                    exit_code = 1
+                },
+            }
+        }
+    }
+    if cli.stats {
+        std.io.StdoutWriter.write_str(mut w, Stats.report(stats, timer.elapsed_ns()))?
+    }
+    if cli.group_errors {
+        let tops = bloodtrail.group.Grouper.top(grouper, cli.top)
+        std.io.StdoutWriter.write_str(mut w, "count     first         last          message\n")?
+        for g in tops {
+            let first = match g.first_ns { .Some(t) => bloodtrail.render.short_time(t), .None => "-" }
+            let last = match g.last_ns { .Some(t) => bloodtrail.render.short_time(t), .None => "-" }
+            std.io.StdoutWriter.write_str(mut w, "${g.count}\t$first\t$last\t${g.sample}\n")?
+        }
+    }
+    std.io.StdoutWriter.finish(move w)?
+    exit_code
+}
+
+/// Stream stdin line by line (bytes, lossy UTF-8).
+fn scan_stdin(snk: view Sink, f: view bloodtrail.filter.Filters, mut stats: Stats, mut g: bloodtrail.group.Grouper, mut w: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong } {
+    let r = std.io.StdinLineReader.new(std.io.Options.bounded(bloodtrail.scan.MAX_LINE_BYTES))
+    loop {
+        let line: Option<Vec<u8>> = try {
+            std.io.StdinLineReader.next_line_bytes(mut r)?
+        } catch {
+            err => fail err
+        }
+        let .Some(bytes) = line else { break }
+        stats.lines_seen += 1
+        stats.bytes_seen += bytes.len()
+        let text = bloodtrail.record.lossy_utf8(bytes.view_of())
+        let p = bloodtrail.record.parse_line(text)
+        if bloodtrail.filter.matches(f, p) {
+            process(p, snk, mut w, mut stats, mut g)?
+        }
+        continue
+    }
+}
+
+/// One finite file stream through the filter.
+fn scan_file_finite(move t: bloodtrail.scan.Tail, snk: view Sink, f: view bloodtrail.filter.Filters, mut stats: Stats, mut g: bloodtrail.group.Grouper, mut w: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong } {
+    let path = bloodtrail.scan.Tail.path(t)
+    let done = loop (tail: bloodtrail.scan.Tail = t) {
+        let (t2, ev) = bloodtrail.scan.Tail.step(move tail)?
+        match ev {
+            .Line { line } => {
+                stats.lines_seen += 1
+                stats.bytes_seen += line.len()
+                let p = bloodtrail.record.parse_line_from(line, path)
+                if bloodtrail.filter.matches(f, p) {
+                    let sent: Result<(), std.sys.IoError> = try process(p, snk, mut w, mut stats, mut g)
+                    match sent {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            bloodtrail.scan.Tail.close(move t2)
+                            fail e
+                        },
+                    }
+                }
+                continue(move t2)
+            },
+            _ => {
+                bloodtrail.scan.Tail.close(move t2)
+                break true
+            },
+        }
+    }
+    let _ = done
+}
+
+/// Merged finite scan across all files.
+fn scan_merged(snk: view Sink, f: view bloodtrail.filter.Filters, mut stats: Stats, mut g: bloodtrail.group.Grouper, mut w: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong } {
+    let m0 = bloodtrail.scan.Merge.open(snk.cli.files)?
+    let done = loop (m: bloodtrail.scan.Merge = m0) {
+        let pair: (bloodtrail.scan.Merge, Option<bloodtrail.record.Parsed>) = try {
+            bloodtrail.scan.Merge.next(move m)?
+        } catch {
+            err => fail err
+        }
+        let (m2, got) = pair
+        let .Some(p) = got else {
+            bloodtrail.scan.Merge.close(move m2)
+            break true
+        }
+        stats.lines_seen += 1
+        stats.bytes_seen += p.record.line.len()
+        if bloodtrail.filter.matches(f, p) {
+            let sent: Result<(), std.sys.IoError> = try process(p, snk, mut w, mut stats, mut g)
+            match sent {
+                .Ok(_) => (),
+                .Err(e) => {
+                    bloodtrail.scan.Merge.close(move m2)
+                    fail e
+                },
+            }
+        }
+        continue(move m2)
+    }
+    let _ = done
+}
+
+/// Follow every file, polling with rotation/truncation recovery.
+fn follow_files(snk: view Sink, f: view bloodtrail.filter.Filters, mut stats: Stats, mut g: bloodtrail.group.Grouper, mut w: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.io.TooLong } {
+    let cli = snk.cli
+    let stack: Vec<bloodtrail.scan.Tail> = []
+    errdefer bloodtrail.scan.close_tails(move stack)
+    for p in cli.files {
+        stack.push(bloodtrail.scan.Tail.open(p)?)
+    }
+    // With --tail N, drain history first and show only the last N lines.
+    if cli.tail > 0 {
+        let keep: Vec<str> = []
+        let n0 = stack.len()
+        for _ in 0..n0 {
+            if stack.is_empty() {
+                break
+            }
+            let popped: Option<bloodtrail.scan.Tail> = try {
+                .Some(stack.pop()?)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            match move popped {
+                .Some(t) => {
+                    let path = bloodtrail.scan.Tail.path(t)
+                    let done = loop (tail: bloodtrail.scan.Tail = t) {
+                        let pair: (bloodtrail.scan.Tail, bloodtrail.scan.Event) = try {
+                            bloodtrail.scan.Tail.step(move tail)?
+                        } catch {
+                            err => fail err
+                        }
+                        let (t2, ev) = pair
+                        let ln = bloodtrail.scan.event_line(ev)
+                        if ln is .Some(line) {
+                            keep.push(line)
+                            if keep.len() > cli.tail {
+                                    let dropped: Option<str> = try {
+                                        .Some(keep.pop()?)
+                                    } catch {
+                                        std.NotFound {} => .None,
+                                    }
+                                    let _ = dropped
+                                }
+                            continue(move t2)
+                        } else {
+                            bloodtrail.scan.Tail.close(move t2)
+                            break true
+                        }
+                    }
+                    let _ = done
+                    let _ = path
+                },
+                .None => (),
+            }
+        }
+        for line in keep {
+            stats.lines_seen += 1
+            let p = bloodtrail.record.parse_line(line)
+            if bloodtrail.filter.matches(f, p) {
+                process(p, snk, mut w, mut stats, mut g)?
+            }
+        }
+        for p in cli.files {
+            stack.push(bloodtrail.scan.Tail.open(p)?)
+        }
+    }
+    // Live loop: rotate the stack each poll cycle; sleep when idle.
+    loop {
+        let n = stack.len()
+        for _ in 0..n {
+            if stack.is_empty() {
+                break
+            }
+            let popped: Option<bloodtrail.scan.Tail> = try {
+                .Some(stack.pop()?)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            match move popped {
+                .Some(t) => {
+                    let path = bloodtrail.scan.Tail.path(t)
+                    let done = loop (tail: bloodtrail.scan.Tail = t) {
+                        let pair: (bloodtrail.scan.Tail, bloodtrail.scan.Event) = try {
+                            bloodtrail.scan.Tail.step(move tail)?
+                        } catch {
+                            err => fail err
+                        }
+                        let (t2, ev) = pair
+                        match ev {
+                            .Line { line } => {
+                                stats.lines_seen += 1
+                                stats.bytes_seen += line.len()
+                                let p = bloodtrail.record.parse_line_from(line, path)
+                                if bloodtrail.filter.matches(f, p) {
+                                    let sent: Result<(), std.sys.IoError> = try process(p, snk, mut w, mut stats, mut g)
+                                    match sent {
+                                        .Ok(_) => (),
+                                        .Err(e) => {
+                                            bloodtrail.scan.Tail.close(move t2)
+                                            fail e
+                                        },
+                                    }
+                                }
+                                continue(move t2)
+                            },
+                            .Idle => {
+                                stack.push(move t2)
+                                break true
+                            },
+                            .Eof => {
+                                bloodtrail.scan.Tail.close(move t2)
+                                break true
+                            },
+                            _ => continue(move t2),
+                        }
+                    }
+                    let _ = done
+                },
+                .None => (),
+            }
+        }
+        if stack.is_empty() {
+            bloodtrail.scan.close_tails(move stack)
+            break
+        }
+        if !std.io.StdoutWriter.is_empty(w) {
+            std.io.StdoutWriter.flush(mut w)?
+        }
+        std.time.sleep(std.time.millis(200))
+        continue
+    }
+}
+
+/// Whether stdout is a character device (a terminal), via fstat.
+pub fn stdout_is_tty() -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(1)
+    let st: Option<std.sys.CStat> = try {
+        .Some(std.os.Fd.fstat(fd)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    let .Some(s) = st else { return false }
+    (std.sys.stat_mode(s) & 0xF000) == 0x2000
+}
+
+/// Whether stdin is a character device (a terminal), via fstat.
+pub fn stdin_is_tty() -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(0)
+    let st: Option<std.sys.CStat> = try {
+        .Some(std.os.Fd.fstat(fd)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    let .Some(s) = st else { return false }
+    (std.sys.stat_mode(s) & 0xF000) == 0x2000
+}
+
+/// Whether NO_COLOR/TERM allow color.
+pub fn env_allows_color() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("NO_COLOR") is .Some(_) {
+        return false
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    term != "dumb" && term != ""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    try {
+        let cli = cli.parse<Cli>(std.os.args())?
+        let stdin_tty = stdin_is_tty()
+        let stdout_tty = stdout_is_tty()
+        let wants_tui = if cli.no_interactive {
+            false
+        } else if cli.interactive {
+            true
+        } else {
+            !cli.files.is_empty() && stdin_tty && stdout_tty
+        }
+        if wants_tui {
+            if !(stdin_tty && stdout_tty) {
+                std.sys.Stdio.eprintln("bloodtrail: interactive mode needs a terminal on stdin and stdout")
+                return 2
+            }
+            let light = match cli.theme {
+                .Some(t) => {
+                    if t == "light" {
+                        true
+                    } else if t == "dark" {
+                        false
+                    } else {
+                        std.sys.Stdio.eprintln("bloodtrail: --theme must be dark or light, got '$t'")
+                        return 2
+                    }
+                },
+                .None => false,
+            }
+            provide { std.sys.Host, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+                return bloodtrail.tuiapp.launch(cli.files.clone(), bloodtrail.tuiapp.TuiOptions { follow: cli.follow, light })
+            }
+        }
+        if cli.files.is_empty() && stdin_tty && stdout_tty && !cli.no_interactive {
+            std.sys.Stdio.eprintln("bloodtrail: no log files given; pass files for the interactive viewer, or pipe data for CLI mode")
+            return 2
+        }
+        let color_on = match cli.color {
+            .Some(how) => how == "always",
+            .None => env_allows_color() && stdout_is_tty(),
+        }
+        run(cli, std.time.wall_ns(), color_on)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bloodtrail: i/o error on $path")
+            1
+        },
+        std.io.TooLong { .. } => {
+            std.sys.Stdio.eprintln("bloodtrail: a single line exceeded ${bloodtrail.scan.MAX_LINE_BYTES} bytes")
+            1
+        },
+        u => cli.report(u),
+    }
+}
